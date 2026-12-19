@@ -8,6 +8,16 @@ on:
         type: string
         required: false
         default: ''
+      build_mode:
+        description: '编译模式：swiftc（默认）或 swiftpm'
+        type: string
+        required: false
+        default: 'swiftc'
+      compile_script:
+        description: '可选：覆盖默认编译逻辑的仓内脚本路径（接收 sparkle output bundles_dir 三个参数）'
+        type: string
+        required: false
+        default: ''
       release_environment:
         description: 'GitHub Release Environment 名称'
         type: string
@@ -114,6 +124,8 @@ jobs:
       MODA_SIGNING_DIR: ${{ github.workspace }}/.build/signing
       MODA_OUTPUT_DIR: ${{ github.workspace }}/.build/release
       MODA_APP_NAME: ${{ inputs.app_name }}
+      MODA_BUILD_MODE: ${{ inputs.build_mode }}
+      MODA_COMPILE_SCRIPT: ${{ inputs.compile_script }}
       MODA_TEST_COMMAND: ${{ inputs.test_command }}
       MODA_EXTRA_RESOURCES: ${{ inputs.extra_resources }}
       MODA_POST_BUNDLE_SCRIPT: ${{ inputs.post_bundle_script }}

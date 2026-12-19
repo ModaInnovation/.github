@@ -30,8 +30,15 @@ executable="$app/Contents/MacOS/${MODA_APP_NAME}"
 if [[ -n "$MODA_PREBUILT" ]]; then
     [[ $(lipo -archs "$MODA_PREBUILT") == arm64 ]]
     install -m 755 "$MODA_PREBUILT" "$executable"
+    prebuilt_dir=$(dirname "$MODA_PREBUILT")
+    shopt -s nullglob
+    for bundle in "$prebuilt_dir"/*.bundle; do
+        base=$(basename "$bundle")
+        ditto --noextattr --norsrc "$bundle" "$app/Contents/Resources/$base"
+    done
+    shopt -u nullglob
 else
-    bash "$SCRIPT_DIR/compile.sh" "$sparkle" "$executable"
+    bash "$SCRIPT_DIR/compile.sh" "$sparkle" "$executable" "$app/Contents/Resources"
 fi
 
 icon_source="${MODA_ICON_SOURCE:-Resources/${MODA_APP_NAME}.png}"
