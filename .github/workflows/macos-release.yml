@@ -1,0 +1,180 @@
+name: Reusable macOS Release
+
+on:
+  workflow_call:
+    inputs:
+      app_name:
+        description: '应用名称（留空则自动从 Resources/Info.plist 的 CFBundleName 读取）'
+        type: string
+        required: false
+        default: ''
+      release_environment:
+        description: 'GitHub Release Environment 名称'
+        type: string
+        required: false
+        default: 'macos-release'
+      test_command:
+        description: '未命中主分支产物时的单元测试命令'
+        type: string
+        required: false
+        default: 'bash Tests/run.sh'
+      extra_resources:
+        description: '除 Info.plist、图标和 *.lproj 外需打入 Contents/Resources 的相对路径列表'
+        type: string
+        required: false
+        default: ''
+      post_bundle_script:
+        description: '打包资源后、签名前执行的扩展脚本路径（接收 app work sparkle 三个参数）'
+        type: string
+        required: false
+        default: ''
+      workflow_file:
+        description: '调用方仓库工作流文件名（供 --reuse 查询 main 成功运行）'
+        type: string
+        required: false
+        default: 'macos.yml'
+      keychain_base64_secret:
+        description: '使用 secrets: inherit 时在 Environment 中查找钥匙串 Base64 的 Secret 名称'
+        type: string
+        required: false
+        default: 'KEYCHAIN_BASE64'
+      keychain_password_secret:
+        description: '使用 secrets: inherit 时在 Environment 中查找钥匙串密码的 Secret 名称'
+        type: string
+        required: false
+        default: 'KEYCHAIN_PASSWORD'
+      sparkle_private_key_secret:
+        description: '使用 secrets: inherit 时在 Environment 中查找 Sparkle 私钥的 Secret 名称'
+        type: string
+        required: false
+        default: 'SPARKLE_PRIVATE_KEY'
+      signing_cert_sha256_secret:
+        description: '使用 secrets: inherit 时在 Environment 中查找证书 SHA-256 指纹的 Secret 名称'
+        type: string
+        required: false
+        default: 'SIGNING_CERT_SHA256'
+      signing_cert_sha256:
+        description: '可选：非机密的正式签名证书 SHA-256 指纹（优先使用 Secret）'
+        type: string
+        required: false
+        default: ''
+      require_signing_cert_sha256:
+        description: '是否强制要求校验正式签名证书 SHA-256 指纹（默认强制开启）'
+        type: boolean
+        required: false
+        default: true
+      release_notes:
+        description: 'GitHub Release 说明正文'
+        type: string
+        required: false
+        default: '适用于 Apple 芯片 Mac，需 macOS 15 或更新版本。使用自签名证书，尚未通过 Apple 公证。'
+      runs_on:
+        description: 'GitHub Actions macOS runner 标签'
+        type: string
+        required: false
+        default: 'macos-15'
+      developer_dir:
+        description: 'Xcode DEVELOPER_DIR 路径'
+        type: string
+        required: false
+        default: '/Applications/Xcode_26.3.app/Contents/Developer'
+      infra_ref:
+        description: 'ModaInnovation/.github 共享脚本检出引用（分支、标签或提交 SHA）'
+        type: string
+        required: false
+        default: 'main'
+    secrets:
+      KEYCHAIN_BASE64:
+        description: '正式签名钥匙串（Base64）；若 Secret 位于 Environment，调用方应使用 secrets: inherit'
+        required: false
+      KEYCHAIN_PASSWORD:
+        description: '正式签名钥匙串密码'
+        required: false
+      SPARKLE_PRIVATE_KEY:
+        description: 'Sparkle Ed25519 私钥'
+        required: false
+      SIGNING_CERT_SHA256:
+        description: '正式签名证书 SHA-256 指纹'
+        required: false
+
+jobs:
+  release:
+    runs-on: ${{ inputs.runs_on }}
+    timeout-minutes: 20
+    environment: ${{ inputs.release_environment }}
+    concurrency:
+      group: macos-release
+      cancel-in-progress: false
+    permissions:
+      contents: write
+      actions: read
+    env:
+      DEVELOPER_DIR: ${{ inputs.developer_dir }}
+      GH_REPO: ${{ github.repository }}
+      MODA_INFRA_DIR: ${{ github.workspace }}/_moda-infra
+      MODA_SIGNING_DIR: ${{ github.workspace }}/.build/signing
+      MODA_OUTPUT_DIR: ${{ github.workspace }}/.build/release
+      MODA_APP_NAME: ${{ inputs.app_name }}
+      MODA_TEST_COMMAND: ${{ inputs.test_command }}
+      MODA_EXTRA_RESOURCES: ${{ inputs.extra_resources }}
+      MODA_POST_BUNDLE_SCRIPT: ${{ inputs.post_bundle_script }}
+      MODA_WORKFLOW_FILE: ${{ inputs.workflow_file }}
+      MODA_RELEASE_NOTES: ${{ inputs.release_notes }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: ModaInnovation/.github
+          ref: ${{ inputs.infra_ref }}
+          path: _moda-infra
+          sparse-checkout: scripts/macos
+          sparse-checkout-cone-mode: true
+          fetch-depth: 1
+          persist-credentials: false
+      - name: 解析应用配置
+        run: bash _moda-infra/scripts/macos/resolve-env.sh >> "$GITHUB_ENV"
+      - name: 校验标签并获取上次发布的清单
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git merge-base --is-ancestor HEAD origin/main
+          test "$(git rev-parse HEAD)" = "$(git rev-parse "${GITHUB_REF}^{commit}")"
+          releases=$(gh release list --exclude-drafts --exclude-pre-releases --json tagName --limit 1)
+          if [[ $(jq -e 'length' <<< "$releases") == 0 ]]; then
+            echo 'PREVIOUS_FEED=--first' >> "$GITHUB_ENV"
+          else
+            gh release download --pattern appcast.xml --dir "$RUNNER_TEMP"
+            echo "PREVIOUS_FEED=$RUNNER_TEMP/appcast.xml" >> "$GITHUB_ENV"
+          fi
+      - name: 校验同一提交的主分支产物，未命中时重新测试和编译
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash _moda-infra/scripts/macos/ci-prepare.sh --reuse
+      - name: 准备签名身份
+        env:
+          KEYCHAIN_BASE64: ${{ secrets.KEYCHAIN_BASE64 || secrets[inputs.keychain_base64_secret] }}
+          KEYCHAIN_PASSWORD: ${{ secrets.KEYCHAIN_PASSWORD || secrets[inputs.keychain_password_secret] }}
+          SPARKLE_KEY: ${{ secrets.SPARKLE_PRIVATE_KEY || secrets[inputs.sparkle_private_key_secret] }}
+          SIGNING_CERT_SHA256: ${{ secrets.SIGNING_CERT_SHA256 || secrets[inputs.signing_cert_sha256_secret] || inputs.signing_cert_sha256 }}
+          REQUIRE_SIGNING_CERT_SHA256: ${{ inputs.require_signing_cert_sha256 }}
+        run: bash _moda-infra/scripts/macos/prepare-signing.sh
+      - name: 构建并校验应用、安装包和更新清单
+        run: |
+          bash _moda-infra/scripts/macos/release-version.sh "$GITHUB_REF_NAME" "$PREVIOUS_FEED"
+          bash _moda-infra/scripts/macos/runner-signing.sh
+          if [[ -x ./build.sh ]]; then
+            ./build.sh
+          else
+            bash _moda-infra/scripts/macos/build.sh
+          fi
+          bash _moda-infra/scripts/macos/appcast.sh
+      - name: 清理签名文件
+        if: always()
+        run: rm -rf -- "$MODA_SIGNING_DIR"
+      - name: 发布已校验的 GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash _moda-infra/scripts/macos/publish.sh

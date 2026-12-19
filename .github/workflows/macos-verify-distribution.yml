@@ -1,0 +1,58 @@
+name: Reusable macOS Verify Distribution
+
+on:
+  workflow_call:
+    inputs:
+      tag:
+        description: '待校验的发布标签（留空则自动取 release.tag_name 或 github.ref_name）'
+        type: string
+        required: false
+        default: ''
+      app_name:
+        description: '应用名称（留空则自动从 Resources/Info.plist 读取）'
+        type: string
+        required: false
+        default: ''
+      extra_download_urls:
+        description: '额外校验的官网直链下载 URL（空格或换行分隔，例如 https://modainnovation.com/modabar/download）'
+        type: string
+        required: false
+        default: ''
+      runs_on:
+        description: 'GitHub Actions macOS runner 标签'
+        type: string
+        required: false
+        default: 'macos-15'
+      infra_ref:
+        description: 'ModaInnovation/.github 共享脚本检出引用（分支、标签或提交 SHA）'
+        type: string
+        required: false
+        default: 'main'
+
+jobs:
+  verify-downloads:
+    runs-on: ${{ inputs.runs_on }}
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    env:
+      MODA_INFRA_DIR: ${{ github.workspace }}/_moda-infra
+      MODA_APP_NAME: ${{ inputs.app_name }}
+      MODA_EXTRA_DOWNLOAD_URLS: ${{ inputs.extra_download_urls }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: ModaInnovation/.github
+          ref: ${{ inputs.infra_ref }}
+          path: _moda-infra
+          sparse-checkout: scripts/macos
+          sparse-checkout-cone-mode: true
+          fetch-depth: 1
+          persist-credentials: false
+      - name: 验证公开下载与更新源
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash _moda-infra/scripts/macos/verify-distribution.sh "${{ inputs.tag || github.event.release.tag_name || github.ref_name }}"
