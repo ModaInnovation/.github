@@ -79,10 +79,9 @@ on:
         required: false
         default: '/Applications/Xcode_26.3.app/Contents/Developer'
       infra_ref:
-        description: 'ModaInnovation/.github 共享脚本检出引用（分支、标签或提交 SHA）'
+        description: 'ModaInnovation/.github 共享脚本检出引用（必须显式锁定，与 uses 中的 @ref 一致）'
         type: string
-        required: false
-        default: 'main'
+        required: true
     secrets:
       KEYCHAIN_BASE64:
         description: '正式签名钥匙串（Base64）；若 Secret 位于 Environment，调用方应使用 secrets: inherit'
@@ -155,10 +154,10 @@ jobs:
         run: bash _moda-infra/scripts/macos/ci-prepare.sh --reuse
       - name: 准备签名身份
         env:
-          KEYCHAIN_BASE64: ${{ secrets.KEYCHAIN_BASE64 || secrets[inputs.keychain_base64_secret] }}
-          KEYCHAIN_PASSWORD: ${{ secrets.KEYCHAIN_PASSWORD || secrets[inputs.keychain_password_secret] }}
-          SPARKLE_KEY: ${{ secrets.SPARKLE_PRIVATE_KEY || secrets[inputs.sparkle_private_key_secret] }}
-          SIGNING_CERT_SHA256: ${{ secrets.SIGNING_CERT_SHA256 || secrets[inputs.signing_cert_sha256_secret] || inputs.signing_cert_sha256 }}
+          KEYCHAIN_BASE64: ${{ secrets[inputs.keychain_base64_secret] || secrets.KEYCHAIN_BASE64 }}
+          KEYCHAIN_PASSWORD: ${{ secrets[inputs.keychain_password_secret] || secrets.KEYCHAIN_PASSWORD }}
+          SPARKLE_KEY: ${{ secrets[inputs.sparkle_private_key_secret] || secrets.SPARKLE_PRIVATE_KEY }}
+          SIGNING_CERT_SHA256: ${{ secrets[inputs.signing_cert_sha256_secret] || secrets.SIGNING_CERT_SHA256 || inputs.signing_cert_sha256 }}
           REQUIRE_SIGNING_CERT_SHA256: ${{ inputs.require_signing_cert_sha256 }}
         run: bash _moda-infra/scripts/macos/prepare-signing.sh
       - name: 构建并校验应用、安装包和更新清单

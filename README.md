@@ -76,6 +76,7 @@ jobs:
       contents: read
     uses: ModaInnovation/.github/.github/workflows/macos-verify-distribution.yml@<commit-sha>
     with:
+      extra_download_urls: 'https://modainnovation.com/modapaste/download'
       infra_ref: <commit-sha>
 ```
 
@@ -85,7 +86,7 @@ jobs:
 
 | 仓库 | `extra_resources` | `test_command` | `post_bundle_script` | `extra_download_urls` |
 | :--- | :--- | :--- | :--- | :--- |
-| `modapaste` | `Outfit.ttf Outfit-OFL.txt` | 默认 `bash Tests/run.sh` | 无 | 无 |
+| `modapaste` | `Outfit.ttf Outfit-OFL.txt` | 默认 `bash Tests/run.sh` | 无 | `https://modainnovation.com/modapaste/download` |
 | `modabar` | `modaBarMark.png Outfit.ttf Outfit-OFL.txt Coast.jpg` | 默认 `bash Tests/run.sh` | 无 | `https://modainnovation.com/modabar/download` |
 | `modatile` | `Outfit.ttf Outfit-OFL.txt Coast.jpg` | 默认 `bash Tests/run.sh` | 无 | 可按需配置 |
 | `modashot` | `Lago.jpg Outfit.ttf Outfit-OFL.txt Sounds` | `bash Tests/run.sh --ci` | `Scripts/intents.sh`（接收绝对路径 `app work sparkle`） | 可按需配置 |
@@ -111,20 +112,24 @@ jobs:
 ## Inputs 与 Secrets 参考
 
 ### `macos-ci.yml` Inputs
+- `infra_ref`（**必填**）：本仓库共享脚本检出引用，必须与 `uses:` 中的 `@<commit-sha>` 保持一致，防止漂移。
 - `app_name`：可选，默认读取 `Info.plist` 的 `CFBundleName`。
 - `test_command`：测试入口命令，默认 `bash Tests/run.sh`。
 - `extra_resources`：附加资源路径列表（相对 `Resources/`）。
 - `post_bundle_script`：打包后、签名前钩子脚本。
+- `expected_feed_url`：可选，覆盖默认 `SUFeedURL` 校验地址（适配自定义更新源域名）。
 - `workflow_file`：调用方工作流文件名，默认 `macos.yml`。
 - `reuse_on_dispatch`：手动触发时是否复用 `main` 产物，默认 `true`。
-- `runs_on` / `developer_dir` / `infra_ref`：Runner、Xcode 与本仓库检出版本控制。
+- `runs_on` / `developer_dir`：Runner 与 Xcode 路径配置。
 
 ### `macos-release.yml` Inputs & Secrets
+- `infra_ref`（**必填**）：与 `uses:` 中的 `@<commit-sha>` 保持一致。
 - 继承上述构建参数，另提供：`release_environment`（默认 `macos-release`）、`keychain_base64_secret`、`keychain_password_secret`、`sparkle_private_key_secret`、`signing_cert_sha256_secret`、`signing_cert_sha256`、`require_signing_cert_sha256`（默认 `true`）、`release_notes`。
-- 可选显式 Secrets：`KEYCHAIN_BASE64`、`KEYCHAIN_PASSWORD`、`SPARKLE_PRIVATE_KEY`、`SIGNING_CERT_SHA256`。
+- 可选显式 Secrets：`KEYCHAIN_BASE64`、`KEYCHAIN_PASSWORD`、`SPARKLE_PRIVATE_KEY`、`SIGNING_CERT_SHA256`（同名查找优先取 `*_secret` 指定前缀名）。
 
 ### `macos-verify-distribution.yml` Inputs
+- `infra_ref`（**必填**）：与 `uses:` 中的 `@<commit-sha>` 保持一致。
 - `tag`：待验证标签（留空自动取 `release.tag_name` 或 `github.ref_name`）。
 - `app_name`：可选应用名。
 - `extra_download_urls`：可选官网直链下载 URL 列表。
-- `runs_on` / `infra_ref`。
+- `runs_on`。

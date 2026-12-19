@@ -34,7 +34,8 @@ plist=Resources/Info.plist
 version=$(plutil -extract CFBundleShortVersionString raw "$plist")
 build=$(plutil -extract CFBundleVersion raw "$plist")
 feed=$(plutil -extract SUFeedURL raw "$plist")
-[[ "$feed" == "https://github.com/${expected_repo}/releases/latest/download/appcast.xml" ]]
+expected_feed="${MODA_EXPECTED_FEED_URL:-https://github.com/${expected_repo}/releases/latest/download/appcast.xml}"
+[[ "$feed" == "$expected_feed" ]]
 [[ $(plutil -extract SUPublicEDKey raw "$plist" | base64 -D | wc -c) -eq 32 ]]
 for field in SURequireSignedFeed SURequireFeedBundleIdentifier SUVerifyUpdateBeforeExtraction; do
     [[ $(plutil -extract "$field" raw "$plist") == true ]]
@@ -70,7 +71,7 @@ shopt -u nullglob
 export MODA_SIGNING_DIR="$work/keys"
 bash "$SCRIPT_DIR/appcast.sh"
 xml="$MODA_OUTPUT_DIR/appcast.xml"
-expected="https://github.com/${expected_repo}/releases/download/v${version}/${MODA_APP_NAME}-${version}-arm64.dmg"
+expected="${feed%/latest/download/appcast.xml}/download/v${version}/${MODA_APP_NAME}-${version}-arm64.dmg"
 [[ $(xmllint --nonet --xpath 'string(/rss/channel/item/enclosure/@url)' "$xml") == "$expected" ]]
 
 reject() {

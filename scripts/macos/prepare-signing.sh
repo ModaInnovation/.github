@@ -12,7 +12,7 @@ moda_load_config
 : "${SPARKLE_KEY:?缺少更新签名密钥}"
 
 require_sha256="${REQUIRE_SIGNING_CERT_SHA256:-true}"
-if [[ "$require_sha256" == "true" ]]; then
+if [[ "$require_sha256" != "false" ]]; then
     : "${SIGNING_CERT_SHA256:?缺少正式签名证书 SHA-256 指纹}"
 fi
 
