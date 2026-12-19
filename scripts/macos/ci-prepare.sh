@@ -24,7 +24,11 @@ restore() {
     archive="$RUNNER_TEMP/${MODA_APP_SLUG}-$id.zip"
     gh api "$api/artifacts/$id/zip" > "$archive" || return 1
     [[ "sha256:$(shasum -a 256 "$archive" | cut -d' ' -f1)" == "$digest" ]] || return 1
-    unzip -p "$archive" "$MODA_APP_NAME" > "$output" || return 1
+    rm -rf "$(dirname "$output")"
+    mkdir -p "$(dirname "$output")"
+    unzip -o -q "$archive" -d "$(dirname "$output")" || return 1
+    [[ -f "$output" ]] || return 1
+    chmod 755 "$output"
     [[ $(lipo -archs "$output") == arm64 ]] || return 1
     echo "已校验并复用 main 运行 $run 的编译产物。"
 }
@@ -40,6 +44,7 @@ trap 'rm -rf "$sparkle"' EXIT
 bash -c "$test_command" &
 test_pid=$!
 status=0
-bash "$SCRIPT_DIR/compile.sh" "$sparkle" "$output" || status=$?
+rm -rf "$(dirname "$output")"/*.bundle
+bash "$SCRIPT_DIR/compile.sh" "$sparkle" "$output" "$(dirname "$output")" || status=$?
 wait "$test_pid" || status=$?
 exit "$status"

@@ -8,6 +8,16 @@ on:
         type: string
         required: false
         default: ''
+      build_mode:
+        description: '编译模式：swiftc（默认）或 swiftpm'
+        type: string
+        required: false
+        default: 'swiftc'
+      compile_script:
+        description: '可选：覆盖默认编译逻辑的仓内脚本路径（接收 sparkle output bundles_dir 三个参数）'
+        type: string
+        required: false
+        default: ''
       test_command:
         description: '单元测试命令'
         type: string
@@ -67,6 +77,8 @@ jobs:
       DEVELOPER_DIR: ${{ inputs.developer_dir }}
       MODA_INFRA_DIR: ${{ github.workspace }}/_moda-infra
       MODA_APP_NAME: ${{ inputs.app_name }}
+      MODA_BUILD_MODE: ${{ inputs.build_mode }}
+      MODA_COMPILE_SCRIPT: ${{ inputs.compile_script }}
       MODA_TEST_COMMAND: ${{ inputs.test_command }}
       MODA_EXTRA_RESOURCES: ${{ inputs.extra_resources }}
       MODA_POST_BUNDLE_SCRIPT: ${{ inputs.post_bundle_script }}
@@ -108,7 +120,7 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ env.MODA_ARTIFACT_NAME }}
-          path: ${{ env.MODA_PREBUILT }}
+          path: ${{ env.MODA_PREBUILT_DIR }}
           retention-days: 7
           if-no-files-found: error
           overwrite: true
