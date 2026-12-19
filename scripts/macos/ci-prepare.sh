@@ -41,10 +41,16 @@ unset GH_TOKEN
 echo "运行测试并编译 Apple 芯片版本。"
 sparkle=$(bash "$SCRIPT_DIR/sparkle.sh")
 trap 'rm -rf "$sparkle"' EXIT
-bash -c "$test_command" &
-test_pid=$!
-status=0
 rm -rf "$(dirname "$output")"/*.bundle
-bash "$SCRIPT_DIR/compile.sh" "$sparkle" "$output" "$(dirname "$output")" || status=$?
-wait "$test_pid" || status=$?
-exit "$status"
+if [[ "${MODA_BUILD_MODE:-swiftc}" == "swiftpm" ]]; then
+    # SwiftPM 会共用全局缓存目录（~/Library/Caches/org.swift.swiftpm），串行执行避免冷缓存并发写入冲突。
+    bash -c "$test_command"
+    bash "$SCRIPT_DIR/compile.sh" "$sparkle" "$output" "$(dirname "$output")"
+else
+    bash -c "$test_command" &
+    test_pid=$!
+    status=0
+    bash "$SCRIPT_DIR/compile.sh" "$sparkle" "$output" "$(dirname "$output")" || status=$?
+    wait "$test_pid" || status=$?
+    exit "$status"
+fi
