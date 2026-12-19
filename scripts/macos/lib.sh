@@ -1,0 +1,64 @@
+#!/bin/bash
+# 供 Moda Innovation macOS 共享构建与发布脚本加载的公共配置解析库。
+# 约定在应用仓库根目录（包含 Resources/Info.plist）中调用。
+
+moda_env_var() {
+    local suffix=$1
+    local generic="MODA_${suffix}"
+    local prefixed="${MODA_ENV_PREFIX}_${suffix}"
+    if [[ -n "${!generic:-}" ]]; then
+        printf '%s' "${!generic}"
+    elif [[ -n "${!prefixed:-}" ]]; then
+        printf '%s' "${!prefixed}"
+    fi
+}
+
+moda_load_config() {
+    local plist="${MODA_INFO_PLIST:-Resources/Info.plist}"
+    if [[ ! -f "$plist" ]]; then
+        echo "请在应用仓库根目录运行（未找到 $plist）。" >&2
+        exit 1
+    fi
+
+    MODA_INFO_PLIST="$plist"
+    if [[ -z "${MODA_APP_NAME:-}" ]]; then
+        MODA_APP_NAME=$(plutil -extract CFBundleName raw "$plist")
+    fi
+    if [[ ! "$MODA_APP_NAME" =~ ^[A-Za-z0-9._-]+$ ]]; then
+        echo "无效的应用名称：$MODA_APP_NAME" >&2
+        exit 1
+    fi
+
+    MODA_BUNDLE_ID=$(plutil -extract CFBundleIdentifier raw "$plist")
+    if [[ -z "$MODA_BUNDLE_ID" ]]; then
+        echo "缺少 CFBundleIdentifier：$plist" >&2
+        exit 1
+    fi
+
+    if [[ -z "${MODA_APP_SLUG:-}" ]]; then
+        MODA_APP_SLUG=$(printf '%s' "$MODA_APP_NAME" | tr '[:upper:]' '[:lower:]')
+    fi
+    if [[ -z "${MODA_ENV_PREFIX:-}" ]]; then
+        MODA_ENV_PREFIX=$(printf '%s' "$MODA_APP_SLUG" | tr '[:lower:]' '[:upper:]' | tr -c 'A-Z0-9' '_')
+        MODA_ENV_PREFIX="${MODA_ENV_PREFIX%_}"
+    fi
+
+    MODA_SIGNING_CERT_NAME="${MODA_SIGNING_CERT_NAME:-${MODA_APP_NAME} Build Signing}"
+    MODA_ARTIFACT_NAME="${MODA_ARTIFACT_NAME:-${MODA_APP_SLUG}-arm64}"
+
+    local git_output_dir git_signing_dir env_output_dir env_signing_dir
+    git_output_dir=$(git config --local --get "${MODA_APP_SLUG}.outputDir" 2>/dev/null || true)
+    git_signing_dir=$(git config --local --get "${MODA_APP_SLUG}.signingDir" 2>/dev/null || true)
+
+    env_output_dir=$(moda_env_var OUTPUT_DIR)
+    env_signing_dir=$(moda_env_var SIGNING_DIR)
+
+    MODA_OUTPUT_DIR="${env_output_dir:-${git_output_dir:-${MODA_DEFAULT_OUTPUT_DIR:-$HOME/agent-output/apps/$MODA_APP_NAME}}}"
+    MODA_SIGNING_DIR="${env_signing_dir:-${git_signing_dir:-${MODA_DEFAULT_SIGNING_DIR:-$HOME/agent-output/secrets/$MODA_APP_NAME/build}}}"
+    MODA_SIGN_IDENTITY="$(moda_env_var SIGN_IDENTITY)"
+    MODA_PREBUILT="$(moda_env_var PREBUILT)"
+
+    export MODA_INFO_PLIST MODA_APP_NAME MODA_APP_SLUG MODA_ENV_PREFIX MODA_BUNDLE_ID
+    export MODA_SIGNING_CERT_NAME MODA_ARTIFACT_NAME
+    export MODA_OUTPUT_DIR MODA_SIGNING_DIR MODA_SIGN_IDENTITY MODA_PREBUILT
+}

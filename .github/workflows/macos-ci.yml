@@ -1,0 +1,114 @@
+name: Reusable macOS CI
+
+on:
+  workflow_call:
+    inputs:
+      app_name:
+        description: '应用名称（留空则自动从 Resources/Info.plist 的 CFBundleName 读取）'
+        type: string
+        required: false
+        default: ''
+      test_command:
+        description: '单元测试命令'
+        type: string
+        required: false
+        default: 'bash Tests/run.sh'
+      extra_resources:
+        description: '除 Info.plist、图标和 *.lproj 外需打入 Contents/Resources 的相对路径列表（空格或换行分隔，留空自动复制 Resources 下其余项）'
+        type: string
+        required: false
+        default: ''
+      post_bundle_script:
+        description: '打包资源后、签名前执行的扩展脚本路径（接收 app work sparkle 三个参数，例如 Scripts/intents.sh）'
+        type: string
+        required: false
+        default: ''
+      expected_feed_url:
+        description: '可选：覆盖期望的 SUFeedURL（用于自定义更新源域名，留空默认匹配 GitHub Releases latest appcast.xml）'
+        type: string
+        required: false
+        default: ''
+      workflow_file:
+        description: '调用方仓库工作流文件名（供 --reuse 查询 main 成功运行）'
+        type: string
+        required: false
+        default: 'macos.yml'
+      reuse_on_dispatch:
+        description: 'workflow_dispatch 手动演练时是否优先复用 main 分支同提交产物'
+        type: boolean
+        required: false
+        default: true
+      runs_on:
+        description: 'GitHub Actions macOS runner 标签'
+        type: string
+        required: false
+        default: 'macos-15'
+      developer_dir:
+        description: 'Xcode DEVELOPER_DIR 路径'
+        type: string
+        required: false
+        default: '/Applications/Xcode_26.3.app/Contents/Developer'
+      infra_ref:
+        description: 'ModaInnovation/.github 共享脚本检出引用（必须显式锁定，与 uses 中的 @ref 一致）'
+        type: string
+        required: true
+
+jobs:
+  ci:
+    runs-on: ${{ inputs.runs_on }}
+    concurrency:
+      group: ci-${{ github.event_name }}-${{ github.ref }}
+      cancel-in-progress: true
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      actions: read
+    env:
+      DEVELOPER_DIR: ${{ inputs.developer_dir }}
+      MODA_INFRA_DIR: ${{ github.workspace }}/_moda-infra
+      MODA_APP_NAME: ${{ inputs.app_name }}
+      MODA_TEST_COMMAND: ${{ inputs.test_command }}
+      MODA_EXTRA_RESOURCES: ${{ inputs.extra_resources }}
+      MODA_POST_BUNDLE_SCRIPT: ${{ inputs.post_bundle_script }}
+      MODA_EXPECTED_FEED_URL: ${{ inputs.expected_feed_url }}
+      MODA_WORKFLOW_FILE: ${{ inputs.workflow_file }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: ModaInnovation/.github
+          ref: ${{ inputs.infra_ref }}
+          path: _moda-infra
+          sparse-checkout: scripts/macos
+          sparse-checkout-cone-mode: true
+          fetch-depth: 1
+          persist-credentials: false
+      - name: 解析应用配置
+        run: bash _moda-infra/scripts/macos/resolve-env.sh >> "$GITHUB_ENV"
+      - name: 并行测试和编译，手动演练时优先复用主分支产物
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REUSE_FLAG: ${{ inputs.reuse_on_dispatch && github.event_name == 'workflow_dispatch' && '--reuse' || '' }}
+        run: bash _moda-infra/scripts/macos/ci-prepare.sh ${REUSE_FLAG:+"$REUSE_FLAG"}
+      - name: 使用临时签名验证打包和更新清单
+        env:
+          MODA_SIGNING_DIR: ${{ runner.temp }}/ci-signing
+        run: |
+          if [[ -x ./setup-signing.sh ]]; then
+            ./setup-signing.sh
+          else
+            bash _moda-infra/scripts/macos/setup-signing.sh
+          fi
+          bash _moda-infra/scripts/macos/runner-signing.sh
+          bash _moda-infra/scripts/macos/test-release.sh
+      - name: 保存通过验证的主分支程序
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ env.MODA_ARTIFACT_NAME }}
+          path: ${{ env.MODA_PREBUILT }}
+          retention-days: 7
+          if-no-files-found: error
+          overwrite: true
