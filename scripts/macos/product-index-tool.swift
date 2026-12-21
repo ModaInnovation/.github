@@ -1,4 +1,5 @@
 import CryptoKit
+import Darwin
 import Foundation
 
 // Standalone zero-dependency Swift CLI for Moda Hub product-index.json.
@@ -13,10 +14,14 @@ enum Proto {
         e.outputFormatting = pretty ? [.sortedKeys, .prettyPrinted] : [.sortedKeys]; return e
     }
     static func decoder() -> JSONDecoder { let d = JSONDecoder(); d.dateDecodingStrategy = .iso8601; return d }
-    static func validateSchema(_ raw: String) throws {
+    static func validateSchema(_ raw: String, exact: Bool = false) throws {
         let p = raw.split(separator: ".", omittingEmptySubsequences: false)
         guard p.count == 2, let maj = Int(p[0]), let min = Int(p[1]), maj >= 0, min >= 0 else { throw ToolError.msg("malformed schemaVersion: \(raw)") }
-        guard maj == majorVersion else { throw ToolError.msg("incompatible schemaVersion: \(raw) (expected major \(majorVersion))") }
+        if exact {
+            guard raw == schemaVersion else { throw ToolError.msg("unsupported schemaVersion for write: \(raw) (only \(schemaVersion) is writable)") }
+        } else {
+            guard maj == majorVersion else { throw ToolError.msg("incompatible schemaVersion: \(raw) (expected major \(majorVersion))") }
+        }
     }
     static func signedMessage(payload: Data, schemaVersion: String, keyId: String) -> Data {
         var m = Data("ModaReleaseProtocol|".utf8)
@@ -35,7 +40,11 @@ struct ReleaseManifest: Codable { let schemaVersion, id, productId, version, bui
 struct EntitlementSnapshot: Codable { let schemaVersion, id, productId, status, source: String; let featureIds: [String]; let capturedAt: Date; let expiresAt: Date? }
 struct SigningKeyRecord: Codable { let keyId: String?; let privateKeyBase64: String; let publicKeyBase64: String? }
 struct ResultSummary: Encodable { let keyId: String; let sequence: UInt64; let generatedAt: String; let productsCount, releasesCount: Int }
-enum ToolError: Error, CustomStringConvertible { case msg(String); var description: String { switch self { case .msg(let s): return s } } }
+enum ToolError: Error, CustomStringConvertible {
+    case msg(String)
+    case assertionMismatch(String)
+    var description: String { switch self { case .msg(let s), .assertionMismatch(let s): return s } }
+}
 
 struct ProductIndexDocument: Codable {
     let schemaVersion: String
@@ -49,7 +58,6 @@ struct ProductIndexDocument: Codable {
         self.schemaVersion = schemaVersion; self.sequence = sequence; self.generatedAt = generatedAt
         self.products = products; self.releases = releases; self.entitlements = entitlements
     }
-
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         schemaVersion = try c.decode(String.self, forKey: .schemaVersion)
@@ -108,6 +116,46 @@ func parseHTTPS(_ raw: String, _ field: String) throws -> URL {
     return u
 }
 
+func validateMinMacOS(_ raw: String) throws -> String {
+    let parts = raw.split(separator: ".", omittingEmptySubsequences: false)
+    guard (2...3).contains(parts.count), parts.allSatisfy({ !$0.isEmpty && $0.allSatisfy({ ("0"..."9").contains($0) }) }) else {
+        throw ToolError.msg("invalid minimumMacOS (expected X.Y or X.Y.Z): \(raw)")
+    }
+    return raw
+}
+
+func parsePublicKey(_ base64: String, label: String) throws -> Curve25519.Signing.PublicKey {
+    guard let raw = Data(base64Encoded: base64), raw.count == 32 else { throw ToolError.msg("invalid \(label)") }
+    return try Curve25519.Signing.PublicKey(rawRepresentation: raw)
+}
+
+func writeAtomic(_ data: Data, to url: URL, mode: mode_t) throws {
+    let dir = url.deletingLastPathComponent()
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    let tmp = dir.appendingPathComponent(".\(url.lastPathComponent).tmp.\(UUID().uuidString)")
+    let fd = Darwin.open(tmp.path, O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW, mode)
+    guard fd >= 0 else { throw ToolError.msg("failed to create temp file: \(String(cString: strerror(errno)))") }
+    var committed = false
+    defer { if !committed { _ = Darwin.unlink(tmp.path) } }
+    guard Darwin.fchmod(fd, mode) == 0 else {
+        _ = Darwin.close(fd); throw ToolError.msg("fchmod failed: \(String(cString: strerror(errno)))")
+    }
+    let writeErr: Int32 = data.withUnsafeBytes { buf in
+        guard let base = buf.baseAddress else { return 0 }
+        var written = 0
+        while written < data.count {
+            let n = Darwin.write(fd, base.advanced(by: written), data.count - written)
+            if n < 0 { if errno == EINTR { continue }; return errno }
+            written += n
+        }
+        return 0
+    }
+    let closeRC = Darwin.close(fd)
+    guard writeErr == 0 && closeRC == 0 else { throw ToolError.msg("failed to write file") }
+    guard Darwin.rename(tmp.path, url.path) == 0 else { throw ToolError.msg("failed to rename temp file: \(String(cString: strerror(errno)))") }
+    committed = true
+}
+
 func loadPrivateKey(filePath: String?, envVar: String, requestedKeyId: String?) throws -> (Curve25519.Signing.PrivateKey, String) {
     let rawText: String
     if let filePath {
@@ -130,43 +178,32 @@ func loadPrivateKey(filePath: String?, envVar: String, requestedKeyId: String?) 
         b64 = rec.privateKeyBase64.trimmingCharacters(in: .whitespacesAndNewlines)
         expectedPub = nonEmpty(rec.publicKeyBase64); fileKeyId = nonEmpty(rec.keyId)
     }
-    guard let seed = Data(base64Encoded: b64), seed.count == 32 else {
-        throw ToolError.msg("Ed25519 private key must decode to 32 raw bytes")
-    }
+    guard let seed = Data(base64Encoded: b64), seed.count == 32 else { throw ToolError.msg("Ed25519 private key must decode to 32 raw bytes") }
     let key = try Curve25519.Signing.PrivateKey(rawRepresentation: seed)
-    if let ep = expectedPub, key.publicKey.rawRepresentation.base64EncodedString() != ep {
-        throw ToolError.msg("publicKeyBase64 does not match privateKeyBase64")
-    }
-    if let req = nonEmpty(requestedKeyId), let fk = fileKeyId, req != fk {
-        throw ToolError.msg("keyId mismatch between flag (\(req)) and key JSON (\(fk))")
-    }
+    if let ep = expectedPub, key.publicKey.rawRepresentation.base64EncodedString() != ep { throw ToolError.msg("publicKeyBase64 does not match privateKeyBase64") }
+    if let req = nonEmpty(requestedKeyId), let fk = fileKeyId, req != fk { throw ToolError.msg("keyId mismatch between flag (\(req)) and key JSON (\(fk))") }
     return (key, nonEmpty(requestedKeyId) ?? fileKeyId ?? "moda-hub-v1")
 }
 
-func verifyAndDecode(_ data: Data, publicKey: Curve25519.Signing.PublicKey, expectedKeyId: String?, requireKeyMatch: Bool) throws -> (SignedProductIndexEnvelope, ProductIndexDocument) {
+func verifyAndDecode(_ data: Data, publicKey: Curve25519.Signing.PublicKey, expectedKeyId: String?, exactSchema: Bool = false) throws -> (SignedProductIndexEnvelope, ProductIndexDocument) {
     let dec = Proto.decoder()
     let env = try dec.decode(SignedProductIndexEnvelope.self, from: data)
-    try Proto.validateSchema(env.schemaVersion)
-    let matches = expectedKeyId == nil || env.keyId == expectedKeyId
-    if requireKeyMatch && !matches {
-        throw ToolError.msg("keyId mismatch: expected \(expectedKeyId ?? ""), got \(env.keyId)")
+    try Proto.validateSchema(env.schemaVersion, exact: exactSchema)
+    if let ek = expectedKeyId, env.keyId != ek {
+        throw ToolError.msg("keyId mismatch: expected \(ek), got \(env.keyId)")
     }
-    if matches {
-        guard let sig = Data(base64Encoded: env.signature),
-              publicKey.isValidSignature(sig, for: Proto.signedMessage(payload: env.payload, schemaVersion: env.schemaVersion, keyId: env.keyId)) else {
-            throw ToolError.msg("Ed25519 signature invalid for keyId=\(env.keyId)")
-        }
-    } else {
-        FileHandle.standardError.write(Data("notice: rotating keyId \(env.keyId) -> \(expectedKeyId ?? "")\n".utf8))
+    guard let sig = Data(base64Encoded: env.signature),
+          publicKey.isValidSignature(sig, for: Proto.signedMessage(payload: env.payload, schemaVersion: env.schemaVersion, keyId: env.keyId)) else {
+        throw ToolError.msg("Ed25519 signature invalid for keyId=\(env.keyId)")
     }
     let doc = try dec.decode(ProductIndexDocument.self, from: env.payload)
     guard env.schemaVersion == doc.schemaVersion else {
         throw ToolError.msg("schemaVersion mismatch (envelope=\(env.schemaVersion), document=\(doc.schemaVersion))")
     }
-    try Proto.validateSchema(doc.schemaVersion)
-    for p in doc.products { try Proto.validateSchema(p.schemaVersion) }
-    for r in doc.releases { try Proto.validateSchema(r.schemaVersion); for a in r.artifacts { try Proto.validateSchema(a.schemaVersion) } }
-    for e in doc.entitlements { try Proto.validateSchema(e.schemaVersion) }
+    try Proto.validateSchema(doc.schemaVersion, exact: exactSchema)
+    for p in doc.products { try Proto.validateSchema(p.schemaVersion, exact: exactSchema) }
+    for r in doc.releases { try Proto.validateSchema(r.schemaVersion, exact: exactSchema); for a in r.artifacts { try Proto.validateSchema(a.schemaVersion, exact: exactSchema) } }
+    for e in doc.entitlements { try Proto.validateSchema(e.schemaVersion, exact: exactSchema) }
     return (env, doc)
 }
 
@@ -174,6 +211,34 @@ func signDocument(_ doc: ProductIndexDocument, keyId: String, key: Curve25519.Si
     let payload = try Proto.encoder(pretty: false).encode(doc)
     let sig = try key.signature(for: Proto.signedMessage(payload: payload, schemaVersion: doc.schemaVersion, keyId: keyId)).base64EncodedString()
     return SignedProductIndexEnvelope(schemaVersion: doc.schemaVersion, keyId: keyId, payload: payload, signature: sig)
+}
+
+func assertUpdatesPresent(_ entries: [UpdateEntry], in doc: ProductIndexDocument) throws {
+    for e in entries {
+        guard let pid = nonEmpty(e.productId) else { throw ToolError.msg("assert-updates entry missing productId") }
+        guard let prod = doc.products.first(where: { $0.productId == pid }) else {
+            throw ToolError.assertionMismatch("missing product \(pid) in read-back index")
+        }
+        if let bid = nonEmpty(e.bundleId), prod.bundleId != bid {
+            throw ToolError.assertionMismatch("bundleId mismatch for \(pid) in read-back index")
+        }
+        if nonEmpty(e.version) != nil || nonEmpty(e.artifactUrl) != nil {
+            guard let ver = nonEmpty(e.version), let bld = nonEmpty(e.build),
+                  let rawUrl = nonEmpty(e.artifactUrl), let sha = nonEmpty(e.sha256)?.lowercased() else {
+                throw ToolError.msg("assert-updates release entry incomplete for \(pid)")
+            }
+            let expectedURL = try parseHTTPS(rawUrl, "artifactUrl").absoluteString
+            let arch = nonEmpty(e.architecture).map(normalizeArch) ?? "arm64"
+            let kind = nonEmpty(e.artifactKind) ?? "dmg"
+            let matched = doc.releases.contains { r in
+                r.productId == pid && r.version == ver && r.build == bld && r.artifacts.contains { a in
+                    a.url.absoluteString == expectedURL && a.sha256.lowercased() == sha && a.architecture == arch && a.kind == kind &&
+                    (e.sizeInBytes == nil || a.sizeInBytes == e.sizeInBytes)
+                }
+            }
+            guard matched else { throw ToolError.assertionMismatch("missing release \(pid)@\(ver) (\(bld)) in read-back index") }
+        }
+    }
 }
 
 func applyUpdates(to existing: ProductIndexDocument, entries: [UpdateEntry], generatedAt: Date) throws -> ProductIndexDocument {
@@ -185,6 +250,7 @@ func applyUpdates(to existing: ProductIndexDocument, entries: [UpdateEntry], gen
         let arch = nonEmpty(e.architecture).map(normalizeArch)
         let web = try nonEmpty(e.websiteURL).map { try parseHTTPS($0, "websiteURL") }
         let icon = try nonEmpty(e.iconURL).map { try parseHTTPS($0, "iconURL") }
+        let minOS = try nonEmpty(e.minimumMacOS).map(validateMinMacOS)
         if let av = nonEmpty(e.availability), !validAvail.contains(av) { throw ToolError.msg("invalid availability: \(av)") }
 
         if let i = products.firstIndex(where: { $0.productId == pid }) {
@@ -199,7 +265,7 @@ func applyUpdates(to existing: ProductIndexDocument, entries: [UpdateEntry], gen
                 bundleId: nonEmpty(e.bundleId) ?? c.bundleId, displayName: nonEmpty(e.displayName) ?? c.displayName,
                 summary: nonEmpty(e.summary) ?? c.summary, supportedArchitectures: archs,
                 availability: av, unavailableReason: reason, iconURL: icon ?? c.iconURL,
-                websiteURL: web ?? c.websiteURL, minimumMacOS: nonEmpty(e.minimumMacOS) ?? c.minimumMacOS,
+                websiteURL: web ?? c.websiteURL, minimumMacOS: minOS ?? c.minimumMacOS,
                 releaseChannel: nonEmpty(e.releaseChannel) ?? c.releaseChannel)
         } else {
             guard let bid = nonEmpty(e.bundleId) else { throw ToolError.msg("new product \(pid) requires bundleId") }
@@ -209,7 +275,7 @@ func applyUpdates(to existing: ProductIndexDocument, entries: [UpdateEntry], gen
                 schemaVersion: Proto.schemaVersion, productId: pid, bundleId: bid, displayName: name,
                 summary: nonEmpty(e.summary) ?? "", supportedArchitectures: [arch ?? "arm64"],
                 availability: av, unavailableReason: av == "available" ? nil : nonEmpty(e.unavailableReason),
-                iconURL: icon, websiteURL: web, minimumMacOS: nonEmpty(e.minimumMacOS),
+                iconURL: icon, websiteURL: web, minimumMacOS: minOS,
                 releaseChannel: nonEmpty(e.releaseChannel) ?? "stable"))
         }
 
@@ -233,15 +299,14 @@ func applyUpdates(to existing: ProductIndexDocument, entries: [UpdateEntry], gen
             let art = Artifact(schemaVersion: Proto.schemaVersion, id: aid, kind: kind, url: url, sha256: sha, sizeInBytes: size, architecture: rArch, signatureStatus: sig)
 
             if let ri = releases.firstIndex(where: { $0.id == rid || ($0.productId == pid && $0.version == ver) }) {
-                let c = releases[ri]
-                var arts = c.artifacts
+                let c = releases[ri]; var arts = c.artifacts
                 if let ai = arts.firstIndex(where: { $0.id == aid || ($0.architecture == rArch && $0.kind == kind) }) { arts[ai] = art } else { arts.append(art) }
                 releases[ri] = ReleaseManifest(schemaVersion: Proto.schemaVersion, id: rid, productId: pid, version: ver, build: bld,
                                                publishedAt: pubAt, releaseNotes: nonEmpty(e.releaseNotes) ?? c.releaseNotes,
-                                               minimumMacOS: nonEmpty(e.minimumMacOS) ?? c.minimumMacOS, artifacts: arts)
+                                               minimumMacOS: minOS ?? c.minimumMacOS, artifacts: arts)
             } else {
                 let rel = ReleaseManifest(schemaVersion: Proto.schemaVersion, id: rid, productId: pid, version: ver, build: bld,
-                                          publishedAt: pubAt, releaseNotes: nonEmpty(e.releaseNotes), minimumMacOS: nonEmpty(e.minimumMacOS), artifacts: [art])
+                                          publishedAt: pubAt, releaseNotes: nonEmpty(e.releaseNotes), minimumMacOS: minOS, artifacts: [art])
                 if let fi = releases.firstIndex(where: { $0.productId == pid }) { releases.insert(rel, at: fi) } else { releases.append(rel) }
             }
         }
@@ -281,20 +346,26 @@ struct ProductIndexTool {
                                            privateKeyBase64: priv.rawRepresentation.base64EncodedString(),
                                            publicKeyBase64: priv.publicKey.rawRepresentation.base64EncodedString())
                 let d = try Proto.encoder(pretty: true).encode(rec) + Data([0x0A])
-                if let out = f["--output"] { try d.write(to: URL(fileURLWithPath: out), options: .atomic) } else { FileHandle.standardOutput.write(d) }
+                if let out = f["--output"] { try writeAtomic(d, to: URL(fileURLWithPath: out), mode: 0o600) } else { FileHandle.standardOutput.write(d) }
             case "verify":
                 guard let inp = f["--input"] else { throw ToolError.msg("verify requires --input") }
                 let pub: Curve25519.Signing.PublicKey; let kid: String?
                 if let pb = nonEmpty(f["--public-key-base64"]) {
-                    guard let raw = Data(base64Encoded: pb), raw.count == 32 else { throw ToolError.msg("invalid --public-key-base64") }
-                    pub = try Curve25519.Signing.PublicKey(rawRepresentation: raw); kid = nonEmpty(f["--key-id"])
+                    pub = try parsePublicKey(pb, label: "--public-key-base64"); kid = nonEmpty(f["--key-id"])
                 } else {
                     let (priv, rk) = try loadPrivateKey(filePath: f["--signing-key-file"], envVar: nonEmpty(f["--signing-key-env"]) ?? "MODA_PRODUCT_INDEX_SIGNING_KEY", requestedKeyId: f["--key-id"])
                     pub = priv.publicKey; kid = rk
                 }
-                let (env, doc) = try verifyAndDecode(try Data(contentsOf: URL(fileURLWithPath: inp)), publicKey: pub, expectedKeyId: kid, requireKeyMatch: kid != nil)
+                let (env, doc) = try verifyAndDecode(try Data(contentsOf: URL(fileURLWithPath: inp)), publicKey: pub, expectedKeyId: kid, exactSchema: false)
                 if let rawSeq = nonEmpty(f["--expected-sequence"]) {
                     guard let seq = UInt64(rawSeq), doc.sequence == seq else { throw ToolError.msg("sequence mismatch (expected \(rawSeq), got \(doc.sequence))") }
+                }
+                if let rawMin = nonEmpty(f["--min-sequence"]) {
+                    guard let minSeq = UInt64(rawMin), doc.sequence >= minSeq else { throw ToolError.msg("sequence \(doc.sequence) below min-sequence \(rawMin)") }
+                }
+                if let assertPath = nonEmpty(f["--assert-updates-json"]) {
+                    let expected = try JSONDecoder().decode([UpdateEntry].self, from: try Data(contentsOf: URL(fileURLWithPath: assertPath)))
+                    try assertUpdatesPresent(expected, in: doc)
                 }
                 try emitSummary(keyId: env.keyId, doc: doc)
             case "update":
@@ -302,21 +373,30 @@ struct ProductIndexTool {
                     throw ToolError.msg("update requires --input, --updates-json, --output")
                 }
                 let (priv, kid) = try loadPrivateKey(filePath: f["--signing-key-file"], envVar: nonEmpty(f["--signing-key-env"]) ?? "MODA_PRODUCT_INDEX_SIGNING_KEY", requestedKeyId: f["--key-id"])
-                let allowRot = nonEmpty(f["--allow-key-rotation"]) == "true"
-                let (_, existing) = try verifyAndDecode(try Data(contentsOf: URL(fileURLWithPath: inp)), publicKey: priv.publicKey, expectedKeyId: kid, requireKeyMatch: !allowRot)
+                let verifyPub: Curve25519.Signing.PublicKey; let verifyKeyId: String?
+                if let prevPub = nonEmpty(f["--previous-public-key-base64"]) {
+                    verifyPub = try parsePublicKey(prevPub, label: "--previous-public-key-base64")
+                    verifyKeyId = nonEmpty(f["--previous-key-id"])
+                } else {
+                    guard nonEmpty(f["--previous-key-id"]) == nil else { throw ToolError.msg("--previous-key-id requires --previous-public-key-base64") }
+                    verifyPub = priv.publicKey; verifyKeyId = kid
+                }
+                let (_, existing) = try verifyAndDecode(try Data(contentsOf: URL(fileURLWithPath: inp)), publicKey: verifyPub, expectedKeyId: verifyKeyId, exactSchema: true)
                 let entries = try JSONDecoder().decode([UpdateEntry].self, from: try Data(contentsOf: URL(fileURLWithPath: upd)))
                 let genAt = try nonEmpty(f["--generated-at"]).map(parseISO8601) ?? Date()
                 let updated = try applyUpdates(to: existing, entries: entries, generatedAt: genAt)
                 let encoded = try Proto.encoder(pretty: true).encode(try signDocument(updated, keyId: kid, key: priv)) + Data([0x0A])
-                let (_, verified) = try verifyAndDecode(encoded, publicKey: priv.publicKey, expectedKeyId: kid, requireKeyMatch: true)
+                let (_, verified) = try verifyAndDecode(encoded, publicKey: priv.publicKey, expectedKeyId: kid, exactSchema: true)
                 guard verified.sequence == existing.sequence + 1 else { throw ToolError.msg("self-verification sequence check failed") }
-                let outURL = URL(fileURLWithPath: out)
-                try FileManager.default.createDirectory(at: outURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-                try encoded.write(to: outURL, options: .atomic)
+                try writeAtomic(encoded, to: URL(fileURLWithPath: out), mode: 0o644)
                 try emitSummary(keyId: kid, doc: verified)
             default:
                 throw ToolError.msg("unknown command: \(cmd)")
             }
+        } catch let err as ToolError {
+            FileHandle.standardError.write(Data("error: \(err)\n".utf8))
+            if case .assertionMismatch = err { exit(42) }
+            exit(1)
         } catch {
             FileHandle.standardError.write(Data("error: \(error)\n".utf8))
             exit(1)

@@ -58,8 +58,8 @@ detect_app_signature_status() {
         return 0
     fi
     display=$(codesign -dvv "$1" 2>&1 || true)
-    if grep -q '^Authority=.*Developer ID' <<< "$display"; then printf 'developerID'
-    elif grep -Eq '^Authority=.*(Apple Distribution|3rd Party Mac Developer)' <<< "$display"; then printf 'appStore'
+    if grep -qi '^Authority=.*Developer ID' <<< "$display"; then printf 'developerID'
+    elif grep -Eqi '^Authority=.*(Apple Distribution|3rd Party Mac Developer)' <<< "$display"; then printf 'appStore'
     else printf 'selfSigned'; fi
 }
 
@@ -138,6 +138,8 @@ fi
 
 tmp_dir=$(mktemp -d)
 trap 'rm -rf -- "$tmp_dir"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 tool_bin="$tmp_dir/product-index-tool"
 swiftc -parse-as-library "$SWIFT_TOOL_SRC" -o "$tool_bin"
@@ -176,7 +178,12 @@ else
     fi
     if [[ -n "$app_path" ]]; then
         [[ -n "$architecture" ]] || architecture=$(detect_app_arch "$app_path" "$info_plist")
-        [[ -n "$signature_status" ]] || signature_status=$(detect_app_signature_status "$app_path")
+        if [[ -z "$signature_status" ]]; then
+            signature_status=$(detect_app_signature_status "$app_path")
+            case "$signature_status" in
+                unsigned|invalid|unknown) die "应用包签名状态不可发布（${signature_status}）：$app_path" ;;
+            esac
+        fi
     fi
     dmg_filename="$latest_asset"
     if [[ -n "$dmg_path" ]]; then
@@ -240,7 +247,17 @@ api_proto_args=(); [[ "$api_base_url" == https://* ]] && api_proto_args=(--proto
 fb_proto_args=(); [[ "$fallback_index_url" == https://* ]] && fb_proto_args=(--proto '=https')
 r2_url="${api_base_url}/accounts/${account_id}/r2/buckets/${bucket}/objects/$(encode_object_key "$r2_key")"
 
-extract_etag() { awk 'tolower($0) ~ /^etag:/ {v=$0; sub(/^[^:]*:[[:space:]]*/, "", v); sub(/\r$/, "", v)} END {if (v != "") print v}' "$1"; }
+extract_etag() {
+    local raw
+    raw=$(awk 'tolower($0) ~ /^etag:/ {v=$0; sub(/^[^:]*:[[:space:]]*/, "", v); sub(/\r$/, "", v)} END {if (v != "") print v}' "$1")
+    [[ -n "$raw" ]] || return 0
+    raw=$(printf '%s' "$raw" | sed -e 's/^[ 	]*//' -e 's/[ 	]*$//')
+    if LC_ALL=C grep -q '[[:cntrl:]]' <<< "$raw"; then return 1; fi
+    case "$raw" in W/*|w/*) raw="${raw#??}" ;; esac
+    if [[ "$raw" == \"*\" ]]; then raw="${raw#\"}"; raw="${raw%\"}"; fi
+    [[ -n "$raw" && "$raw" != *\"* && ! "$raw" =~ [[:space:]] ]] || return 1
+    printf '"%s"' "$raw"
+}
 
 fetch_baseline() {
     local body=$1 mode_out=$2 etag_out=$3 headers code etag
@@ -251,8 +268,8 @@ fetch_baseline() {
         headers="$tmp_dir/get.headers"
         code=$(curl -sS ${api_proto_args[@]+"${api_proto_args[@]}"} --max-time 60 -H @"$auth_header_file" -D "$headers" -o "$body" -w '%{http_code}' "$r2_url")
         if [[ "$code" == "200" ]]; then
-            etag=$(extract_etag "$headers")
-            [[ -n "$etag" || "$dry_run" == true ]] || die "R2 GET ${r2_key} 缺少 ETag，无法安全执行 If-Match。"
+            etag=$(extract_etag "$headers" || true)
+            [[ -n "$etag" || "$dry_run" == true ]] || die "R2 GET ${r2_key} 缺少有效 ETag，无法安全执行 If-Match。"
             printf 'existing' > "$mode_out"; printf '%s' "$etag" > "$etag_out"; return 0
         elif [[ "$code" != "404" ]]; then
             echo "读取 R2 产品索引失败：key=${r2_key} HTTP=${code}" >&2; [[ -s "$body" ]] && cat "$body" >&2; exit 1
@@ -303,7 +320,15 @@ while (( attempt <= max_retries )); do
 
     verify_code=$(curl -sS ${api_proto_args[@]+"${api_proto_args[@]}"} --max-time 60 -H @"$auth_header_file" -o "$readback_file" -w '%{http_code}' "$r2_url")
     [[ "$verify_code" == "200" ]] || die "上传后回读 R2 索引失败：key=${r2_key} HTTP=${verify_code}"
-    "$tool_bin" verify --input "$readback_file" --expected-sequence "$new_seq" "${tool_key_args[@]}" >/dev/null
+    verify_rc=0
+    "$tool_bin" verify --input "$readback_file" --min-sequence "$new_seq" --assert-updates-json "$updates_json" "${tool_key_args[@]}" >/dev/null || verify_rc=$?
+    if [[ "$verify_rc" == "42" ]]; then
+        (( attempt == max_retries )) && die "回读连续 ${max_retries} 次发现本次更新被并发覆盖，已中止。"
+        echo "回读校验发现本次更新被并发覆盖（第 ${attempt}/${max_retries} 次），重新拉取并合并重试..." >&2
+        sleep "$retry_delay"; attempt=$((attempt + 1)); continue
+    elif [[ "$verify_rc" != "0" ]]; then
+        exit "$verify_rc"
+    fi
 
     [[ -n "$output_path" ]] && mkdir -p "$(dirname "$output_path")" && cp "$candidate_file" "$output_path"
     echo "已更新并验签 R2 产品索引：${r2_key} (keyId=${key_id}, sequence=${new_seq}, products=${products_count}, releases=${releases_count})"

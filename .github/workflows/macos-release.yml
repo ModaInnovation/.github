@@ -124,10 +124,10 @@ on:
         required: false
         default: ''
       product_release_channel:
-        description: 'Moda Hub 产品发布通道'
+        description: '可选：覆盖 Moda Hub 产品发布通道（留空时已有产品保留原通道，新产品默认 stable）'
         type: string
         required: false
-        default: 'stable'
+        default: ''
       product_index_r2_key:
         description: 'Cloudflare R2 中 Moda Hub 产品索引对象键'
         type: string
@@ -356,10 +356,15 @@ jobs:
           [[ -n "${MODA_PRODUCT_INDEX_SIGNING_KEY:-}" ]] || skip_or_fail "缺少产品索引签名私钥 Secret（MODA_PRODUCT_INDEX_SIGNING_KEY）"
           [[ -n "${CLOUDFLARE_ACCOUNT_ID:-}" && -n "${CLOUDFLARE_R2_API_TOKEN:-}" ]] || skip_or_fail "缺少 Cloudflare R2 凭据（CLOUDFLARE_ACCOUNT_ID / CLOUDFLARE_R2_API_TOKEN）"
 
-          version=$(plutil -extract CFBundleShortVersionString raw Resources/Info.plist)
+          app_bundle="$MODA_OUTPUT_DIR/${MODA_APP_NAME}.app"
+          if [[ -f "$app_bundle/Contents/Info.plist" ]]; then
+            info_plist="$app_bundle/Contents/Info.plist"
+          else
+            info_plist="Resources/Info.plist"
+          fi
+          version=$(plutil -extract CFBundleShortVersionString raw "$info_plist")
           tag="v$version"
           dmg="$MODA_OUTPUT_DIR/${MODA_APP_NAME}-${version}-arm64.dmg"
-          app_bundle="$MODA_OUTPUT_DIR/${MODA_APP_NAME}.app"
           latest_json="$MODA_OUTPUT_DIR/r2-staging/latest.json"
 
           args=(
@@ -371,7 +376,7 @@ jobs:
             --product-id "$PRODUCT_ID"
             --tag "$tag"
             --dmg "$dmg"
-            --info-plist Resources/Info.plist
+            --info-plist "$info_plist"
           )
           [[ -d "$app_bundle" ]] && args+=(--app "$app_bundle")
           [[ -f "$latest_json" ]] && args+=(--latest-json "$latest_json")
