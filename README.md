@@ -22,8 +22,9 @@ scripts/macos/
   release-version.sh             # 标签校验、旧 appcast 验签、Sparkle 构建号防倒退
   appcast.sh                     # 挂载 DMG 校验、Ed25519 公私钥配对校验、生成并签发 appcast.xml
   publish.sh                     # Draft 发布、资产上传与 SHA-256 核对、转正 Latest
+  upload-r2-release.sh           # 按统一 R2 契约原子同步 DMG、.sha256、appcast.xml 与 latest.json
   test-release.sh                # 发布演练：Info.plist / .strings 语法检查 / 签名 / 负面用例 / 构建号防倒退
-  verify-distribution.sh         # 公开下载验包（Sparkle 更新源 + DMG + 可选官网直链）
+  verify-distribution.sh         # 公开下载验包（Sparkle 更新源 + DMG + 可选官网直链，兼容 GitHub 与 R2）
   local-release.sh               # 本机签名发布模式一键串联脚本
 ```
 
@@ -125,11 +126,13 @@ jobs:
 ### `macos-release.yml` Inputs & Secrets
 - `infra_ref`（**必填**）：与 `uses:` 中的 `@<commit-sha>` 保持一致。
 - 继承上述构建参数，另提供：`release_environment`（默认 `macos-release`）、`keychain_base64_secret`、`keychain_password_secret`、`sparkle_private_key_secret`、`signing_cert_sha256_secret`、`signing_cert_sha256`、`require_signing_cert_sha256`（默认 `true`）、`release_notes`。
-- 可选显式 Secrets：`KEYCHAIN_BASE64`、`KEYCHAIN_PASSWORD`、`SPARKLE_PRIVATE_KEY`、`SIGNING_CERT_SHA256`（同名查找优先取 `*_secret` 指定前缀名）。
+- Cloudflare R2 同步输入：`r2_bucket`（默认 `moda-releases`）、`r2_public_base_url`（默认 `https://dl.modainnovation.com`）、`r2_app_slug`（默认仓库名小写）、`r2_account_id_secret`（默认 `CLOUDFLARE_ACCOUNT_ID`）、`r2_api_token_secret`（默认 `CLOUDFLARE_R2_API_TOKEN`，兼容回退 `CLOUDFLARE_API_TOKEN`）、`require_r2_upload`（默认 `false`，未配置凭据时输出 warning 并跳过）。
+- 可选显式 Secrets：`KEYCHAIN_BASE64`、`KEYCHAIN_PASSWORD`、`SPARKLE_PRIVATE_KEY`、`SIGNING_CERT_SHA256`、`CLOUDFLARE_ACCOUNT_ID`、`CLOUDFLARE_R2_API_TOKEN`、`CLOUDFLARE_API_TOKEN`（同名查找优先取 `*_secret` 指定前缀名）。
 
 ### `macos-verify-distribution.yml` Inputs
 - `infra_ref`（**必填**）：与 `uses:` 中的 `@<commit-sha>` 保持一致。
 - `tag`：待验证标签（留空自动取 `release.tag_name` 或 `github.ref_name`）。
 - `app_name`：可选应用名。
-- `extra_download_urls`：可选官网直链下载 URL 列表。
+- `extra_download_urls`：可选官网直链下载 URL 列表（支持 302 跳转至 `dl.modainnovation.com` 或 GitHub Releases）。
+- `r2_public_base_url` / `r2_app_slug`：可选 R2 公网基址与 slug 覆盖。
 - `runs_on`。

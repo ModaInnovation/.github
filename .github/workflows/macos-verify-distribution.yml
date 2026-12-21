@@ -18,6 +18,16 @@ on:
         type: string
         required: false
         default: ''
+      r2_public_base_url:
+        description: 'Cloudflare R2 公网下载基址（校验跳转目标域名白名单）'
+        type: string
+        required: false
+        default: 'https://dl.modainnovation.com'
+      r2_app_slug:
+        description: '可选：覆盖 R2 对象前缀应用 slug（留空默认取仓库名小写或应用 slug）'
+        type: string
+        required: false
+        default: ''
       runs_on:
         description: 'GitHub Actions macOS runner 标签'
         type: string
@@ -38,6 +48,9 @@ jobs:
       MODA_INFRA_DIR: ${{ github.workspace }}/_moda-infra
       MODA_APP_NAME: ${{ inputs.app_name }}
       MODA_EXTRA_DOWNLOAD_URLS: ${{ inputs.extra_download_urls }}
+      MODA_R2_PUBLIC_BASE_URL: ${{ inputs.r2_public_base_url }}
+      MODA_R2_APP_SLUG: ${{ inputs.r2_app_slug }}
+      GH_REPO: ${{ github.repository }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
