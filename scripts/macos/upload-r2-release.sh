@@ -1,0 +1,482 @@
+#!/bin/bash
+set -euo pipefail
+umask 077
+
+# 将 macOS Release 产物按统一 R2 对象契约同步上传至 Cloudflare R2。
+# 上传顺序严格保证原子性：
+#   1. <slug>/<tag>/<dmg_filename>
+#   2. <slug>/<tag>/<dmg_filename>.sha256
+#   3. <slug>/appcast.xml（若存在）
+#   4. <slug>/latest.json
+
+DEFAULT_R2_BUCKET="moda-releases"
+DEFAULT_R2_PUBLIC_BASE_URL="https://dl.modainnovation.com"
+DEFAULT_CLOUDFLARE_API_BASE_URL="https://api.cloudflare.com/client/v4"
+MAX_R2_REST_BYTES=314572800 # Cloudflare R2 REST API 单文件上限 300 MiB
+
+IMMUTABLE_CACHE_CONTROL="public, max-age=31536000, immutable"
+POINTER_CACHE_CONTROL="public, max-age=60, stale-while-revalidate=300"
+
+usage() {
+    cat <<'EOF'
+用法: upload-r2-release.sh --tag <tag> --dmg <path> [选项]
+
+选项:
+  --bucket <name>           R2 桶名（默认: $R2_BUCKET 或 moda-releases）
+  --public-base-url <url>   公网下载基址（默认: $R2_PUBLIC_BASE_URL 或 https://dl.modainnovation.com）
+  --slug <slug>             应用 slug（默认: $R2_APP_SLUG、仓库名小写或 $MODA_APP_SLUG）
+  --tag <tag>               发布标签，如 v0.17.1（默认: $RELEASE_TAG 或 $GITHUB_REF_NAME）
+  --dmg <path>              DMG 安装包路径（默认: $R2_DMG_PATH）
+  --sha256-file <path>      可选：已生成的 .sha256 文件（未指定时自动检测 <dmg>.sha256 或生成）
+  --appcast <path>          可选：appcast.xml 路径（未指定时自动检测同目录 appcast.xml）
+  --published-at <iso8601>  可选：发布时间 UTC ISO-8601（默认当前 UTC 时间）
+  --staging-dir <dir>       可选：保留生成/改写后的元数据文件目录
+  --api-base-url <url>      可选：Cloudflare API 基址（默认: https://api.cloudflare.com/client/v4）
+  --dry-run                 仅校验输入、生成元数据并打印上传计划，不实际上传
+  -h, --help                显示帮助
+EOF
+}
+
+die() {
+    echo "错误：$*" >&2
+    exit 1
+}
+
+file_size_bytes() {
+    local path=$1
+    if stat -f %z "$path" >/dev/null 2>&1; then
+        stat -f %z "$path"
+    else
+        stat -c %s "$path"
+    fi
+}
+
+compute_sha256() {
+    local path=$1
+    if command -v shasum >/dev/null 2>&1; then
+        shasum -a 256 "$path" | awk '{print tolower($1)}'
+    elif command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "$path" | awk '{print tolower($1)}'
+    else
+        die "缺少 shasum 或 sha256sum 工具。"
+    fi
+}
+
+# 逐段进行 RFC 3986 编码，保留路径分隔符 '/' 不转义为 '%2F'。
+encode_object_key() {
+    jq -rn --arg key "$1" '$key | split("/") | map(@uri) | join("/")'
+}
+
+bucket="${R2_BUCKET:-$DEFAULT_R2_BUCKET}"
+public_base_url="${R2_PUBLIC_BASE_URL:-$DEFAULT_R2_PUBLIC_BASE_URL}"
+api_base_url="${CLOUDFLARE_API_BASE_URL:-$DEFAULT_CLOUDFLARE_API_BASE_URL}"
+slug="${R2_APP_SLUG:-}"
+tag="${RELEASE_TAG:-${GITHUB_REF_NAME:-}}"
+dmg_path="${R2_DMG_PATH:-}"
+sha256_file="${R2_SHA256_FILE:-}"
+appcast_path="${R2_APPCAST_PATH:-}"
+appcast_explicit=false
+published_at="${R2_PUBLISHED_AT:-}"
+staging_dir=""
+dry_run=false
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --bucket) bucket=${2:?缺少 --bucket 参数}; shift 2 ;;
+        --public-base-url) public_base_url=${2:?缺少 --public-base-url 参数}; shift 2 ;;
+        --slug) slug=${2:?缺少 --slug 参数}; shift 2 ;;
+        --tag) tag=${2:?缺少 --tag 参数}; shift 2 ;;
+        --dmg) dmg_path=${2:?缺少 --dmg 参数}; shift 2 ;;
+        --sha256-file) sha256_file=${2:?缺少 --sha256-file 参数}; shift 2 ;;
+        --appcast) appcast_path=${2:?缺少 --appcast 参数}; appcast_explicit=true; shift 2 ;;
+        --published-at) published_at=${2:?缺少 --published-at 参数}; shift 2 ;;
+        --staging-dir) staging_dir=${2:?缺少 --staging-dir 参数}; shift 2 ;;
+        --api-base-url) api_base_url=${2:?缺少 --api-base-url 参数}; shift 2 ;;
+        --dry-run) dry_run=true; shift ;;
+        -h|--help) usage; exit 0 ;;
+        *) die "未知参数：$1" ;;
+    esac
+done
+
+public_base_url="${public_base_url%/}"
+api_base_url="${api_base_url%/}"
+
+[[ "$public_base_url" =~ ^https://[^[:space:]]+$ ]] || die "无效的公网基址（必须以 https:// 开头）：$public_base_url"
+[[ "$bucket" =~ ^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$ ]] || die "无效的 R2 桶名：$bucket"
+
+if [[ ! "$api_base_url" =~ ^https://[^[:space:]]+$ ]]; then
+    if [[ ! "$api_base_url" =~ ^http://(127\.0\.0\.1|localhost)(:[0-9]+)?(/[^[:space:]]*)?$ ]]; then
+        die "无效的 API 基址（仅允许 https:// 或本地回环地址）：$api_base_url"
+    fi
+fi
+
+if [[ -z "$slug" ]]; then
+    repo_source="${GITHUB_REPOSITORY:-${GH_REPO:-}}"
+    if [[ -n "$repo_source" ]]; then
+        slug="${repo_source#*/}"
+    elif [[ -n "${MODA_APP_SLUG:-}" ]]; then
+        slug="$MODA_APP_SLUG"
+    fi
+fi
+slug=$(printf '%s' "$slug" | tr '[:upper:]' '[:lower:]')
+[[ -n "$slug" ]] || die "缺少应用 slug（请通过 --slug、R2_APP_SLUG 或 GITHUB_REPOSITORY 提供）。"
+[[ "$slug" =~ ^[a-z0-9][a-z0-9._-]*$ && "$slug" != *".."* ]] || die "无效的应用 slug：$slug"
+
+[[ -n "$tag" ]] || die "缺少发布标签（请通过 --tag 或 RELEASE_TAG 提供）。"
+[[ "$tag" != "." && "$tag" != *"/"* && "$tag" != *".."* && ! "$tag" =~ [[:space:]] ]] || die "无效的发布标签：$tag"
+version="${tag#v}"
+[[ -n "$version" ]] || die "发布标签去掉 v 前缀后版本为空：$tag"
+
+[[ -n "$dmg_path" && -f "$dmg_path" ]] || die "未找到 DMG 安装包：${dmg_path:-<empty>}"
+dmg_filename="$(basename "$dmg_path")"
+dmg_size=$(file_size_bytes "$dmg_path")
+[[ "$dmg_size" =~ ^[1-9][0-9]*$ ]] || die "DMG 文件大小必须为正整数：$dmg_size"
+(( dmg_size <= MAX_R2_REST_BYTES )) || die "DMG 大小超过 Cloudflare R2 REST API 单文件限制（300 MiB）：${dmg_size} bytes"
+dmg_sha256=$(compute_sha256 "$dmg_path")
+[[ "$dmg_sha256" =~ ^[0-9a-f]{64}$ ]] || die "DMG SHA-256 格式无效：$dmg_sha256"
+
+if [[ -z "$published_at" ]]; then
+    published_at=$(date -u '+%Y-%m-%dT%H:%M:%SZ')
+fi
+[[ "$published_at" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?Z$ ]] \
+    || die "publishedAt 必须为 UTC ISO-8601 格式（如 2026-12-21T10:00:00Z）：$published_at"
+
+command -v jq >/dev/null 2>&1 || die "缺少 jq。"
+
+if [[ "$dry_run" == false ]]; then
+    account_id="${CLOUDFLARE_ACCOUNT_ID:-}"
+    api_token="${CLOUDFLARE_R2_API_TOKEN:-${CLOUDFLARE_API_TOKEN:-}}"
+    [[ -n "$account_id" ]] || die "缺少环境变量 CLOUDFLARE_ACCOUNT_ID。"
+    [[ "$account_id" =~ ^[0-9a-fA-F]{32}$ ]] || die "CLOUDFLARE_ACCOUNT_ID 格式无效（应为 32 位十六进制）。"
+    [[ -n "$api_token" ]] || die "缺少环境变量 CLOUDFLARE_R2_API_TOKEN（或兼容变量 CLOUDFLARE_API_TOKEN）。"
+    [[ "$api_token" != *$'\r'* && "$api_token" != *$'\n'* ]] || die "CLOUDFLARE_R2_API_TOKEN 包含非法换行符。"
+    command -v curl >/dev/null 2>&1 || die "缺少 curl。"
+fi
+
+tmp_dir=$(mktemp -d)
+cleanup() {
+    rm -rf -- "$tmp_dir"
+}
+trap cleanup EXIT
+
+if [[ -n "$staging_dir" ]]; then
+    mkdir -p "$staging_dir"
+    work_dir="$staging_dir"
+else
+    work_dir="$tmp_dir"
+fi
+
+# 1. 准备 .sha256 校验文件（若已有则校验一致后直接复用，否则自动生成）。
+dmg_dir="$(dirname "$dmg_path")"
+if [[ -n "$sha256_file" ]]; then
+    [[ -f "$sha256_file" ]] || die "未找到指定的 SHA-256 校验文件：$sha256_file"
+    upload_sha256_path="$sha256_file"
+elif [[ -f "${dmg_path}.sha256" ]]; then
+    upload_sha256_path="${dmg_path}.sha256"
+else
+    upload_sha256_path="${work_dir}/${dmg_filename}.sha256"
+    printf '%s  %s\n' "$dmg_sha256" "$dmg_filename" > "$upload_sha256_path"
+fi
+
+recorded_sha256=$(awk 'NR==1 {print tolower($1)}' "$upload_sha256_path")
+[[ "$recorded_sha256" =~ ^[0-9a-f]{64}$ ]] || die "SHA-256 校验文件首行格式无效：$upload_sha256_path"
+[[ "$recorded_sha256" == "$dmg_sha256" ]] \
+    || die "SHA-256 校验文件与 DMG 不一致：文件=${recorded_sha256}，实际=${dmg_sha256}"
+
+# 2. 计算对象键与公网地址。
+dmg_key="${slug}/${tag}/${dmg_filename}"
+sha256_key="${dmg_key}.sha256"
+appcast_key="${slug}/appcast.xml"
+latest_key="${slug}/latest.json"
+
+encoded_dmg_key="$(encode_object_key "$dmg_key")"
+public_dmg_url="${public_base_url}/${encoded_dmg_key}"
+
+# 3. 生成 latest.json。
+latest_json_path="${work_dir}/latest.json"
+jq -n \
+    --arg app "$slug" \
+    --arg tag "$tag" \
+    --arg version "$version" \
+    --arg asset "$dmg_filename" \
+    --arg url "$public_dmg_url" \
+    --arg sha256 "$dmg_sha256" \
+    --argjson size "$dmg_size" \
+    --arg publishedAt "$published_at" \
+    '{app: $app, tag: $tag, version: $version, asset: $asset, url: $url, sha256: $sha256, size: $size, publishedAt: $publishedAt}' \
+    > "$latest_json_path"
+
+# 4. 校验或改写 appcast.xml 的 enclosure url（优先自动检测已预签名的 appcast-r2.xml）。
+if [[ "$appcast_explicit" == true ]]; then
+    [[ -f "$appcast_path" ]] || die "未找到指定的 appcast.xml：$appcast_path"
+elif [[ -z "$appcast_path" ]]; then
+    if [[ -f "${dmg_dir}/appcast-r2.xml" ]]; then
+        appcast_path="${dmg_dir}/appcast-r2.xml"
+    elif [[ -f "${dmg_dir}/appcast.xml" ]]; then
+        appcast_path="${dmg_dir}/appcast.xml"
+    fi
+fi
+
+upload_appcast_path=""
+if [[ -n "$appcast_path" && -f "$appcast_path" ]]; then
+    command -v python3 >/dev/null 2>&1 || die "处理 appcast.xml 需要 python3。"
+    upload_appcast_path="${work_dir}/appcast.xml"
+    python3 - "$appcast_path" "$upload_appcast_path" "$public_dmg_url" "$version" "$dmg_filename" <<'PY'
+import posixpath
+import re
+import shutil
+import sys
+import urllib.parse
+import xml.etree.ElementTree as ET
+from xml.sax.saxutils import quoteattr
+
+src_path, dst_path, new_url, target_version, dmg_filename = sys.argv[1:6]
+SPARKLE_NS = "http://www.andymatuschak.org/xml-namespaces/sparkle"
+SPARKLE_SHORT_VERSION = f"{{{SPARKLE_NS}}}shortVersionString"
+SPARKLE_ED_SIG = f"{{{SPARKLE_NS}}}edSignature"
+
+with open(src_path, "r", encoding="utf-8") as fh:
+    original = fh.read()
+
+orig_root = ET.fromstring(original)
+orig_items = orig_root.findall("./channel/item")
+if not orig_items:
+    raise SystemExit("appcast.xml 中未找到任何 <item>。")
+
+def item_enclosure_filename(item):
+    enc = item.find("enclosure")
+    if enc is None:
+        return None
+    url = enc.attrib.get("url", "")
+    parsed = urllib.parse.urlparse(url)
+    return urllib.parse.unquote(posixpath.basename(parsed.path))
+
+def local_name(tag_or_attr):
+    return tag_or_attr.split("}", 1)[-1]
+
+def has_feed_signature(raw_xml, root):
+    for elem in root.iter():
+        ename = local_name(elem.tag)
+        if ename != "enclosure":
+            for attr in elem.attrib:
+                if local_name(attr) in ("feedSignature", "edSignature"):
+                    return True
+        if ename in ("feedSignature", "edSignature"):
+            return True
+    for comment in re.findall(r"<!--(.*?)-->", raw_xml, re.DOTALL):
+        lowered = comment.lower()
+        if "feedsignature" in lowered or "edsignature" in lowered or ("sparkle" in lowered and "sig" in lowered):
+            return True
+    return False
+
+target_idx = None
+if len(orig_items) == 1:
+    target_idx = 0
+else:
+    for idx, item in enumerate(orig_items):
+        short_ver = item.findtext(SPARKLE_SHORT_VERSION)
+        if short_ver is not None and short_ver.strip() == target_version:
+            target_idx = idx
+            break
+    if target_idx is None:
+        for idx, item in enumerate(orig_items):
+            if item_enclosure_filename(item) == dmg_filename:
+                target_idx = idx
+                break
+if target_idx is None:
+    raise SystemExit(
+        f"appcast.xml 包含多个 <item>，但未找到匹配版本 {target_version} 或文件 {dmg_filename} 的条目。"
+    )
+
+target_enc = orig_items[target_idx].find("enclosure")
+if target_enc is None:
+    raise SystemExit("目标 <item> 中未找到 <enclosure>。")
+
+# 已指向目标 R2 URL 时原样按字节复制，确保全量 feed Ed25519 签名绝不被破坏。
+if target_enc.attrib.get("url") == new_url:
+    shutil.copyfile(src_path, dst_path)
+    raise SystemExit(0)
+
+# 若需要改写 URL 但输入已包含 Sparkle 全量 feed 签名，拒绝静默篡改。
+if has_feed_signature(original, orig_root):
+    raise SystemExit(
+        "拒绝改写已签名的 appcast.xml：修改 <enclosure url> 会破坏 Sparkle 全量 feed Ed25519 签名。"
+        "请在签名阶段预生成并签名指向目标 R2 URL 的 appcast-r2.xml 后再传入。"
+    )
+
+item_matches = list(re.finditer(r"<item\b[^>]*>.*?</item>", original, re.DOTALL))
+if len(item_matches) != len(orig_items):
+    raise SystemExit("appcast.xml 的 <item> 结构与 XML 解析结果不一致。")
+
+match = item_matches[target_idx]
+item_text = match.group(0)
+
+enc_match = re.search(r"<enclosure\b[^>]*>", item_text, re.DOTALL)
+if enc_match is None:
+    raise SystemExit("目标 <item> 中未找到 <enclosure>。")
+
+enc_text = enc_match.group(0)
+updated_enc, count = re.subn(
+    r'(\burl\s*=\s*)(?:"[^"]*"|\'[^\']*\')',
+    lambda m: f"{m.group(1)}{quoteattr(new_url)}",
+    enc_text,
+    count=1,
+)
+if count != 1:
+    raise SystemExit("目标 <enclosure> 中未找到 url 属性。")
+
+updated_item = item_text[: enc_match.start()] + updated_enc + item_text[enc_match.end() :]
+updated = original[: match.start()] + updated_item + original[match.end() :]
+
+new_root = ET.fromstring(updated)
+new_items = new_root.findall("./channel/item")
+if len(new_items) != len(orig_items):
+    raise SystemExit("改写后 <item> 数量变化。")
+
+for idx, (o_item, n_item) in enumerate(zip(orig_items, new_items)):
+    o_enc = o_item.find("enclosure")
+    n_enc = n_item.find("enclosure")
+    if (o_enc is None) != (n_enc is None):
+        raise SystemExit(f"第 {idx + 1} 个 <item> 的 <enclosure> 丢失。")
+    if o_enc is None:
+        continue
+    for attr in (SPARKLE_ED_SIG, "length", "type"):
+        if o_enc.attrib.get(attr) != n_enc.attrib.get(attr):
+            raise SystemExit(f"第 {idx + 1} 个 <item> 的 <enclosure> 属性 {attr} 被意外修改。")
+    if idx == target_idx:
+        if n_enc.attrib.get("url") != new_url:
+            raise SystemExit("改写后的 <enclosure url> 与预期不一致。")
+    else:
+        if n_enc.attrib.get("url") != o_enc.attrib.get("url"):
+            raise SystemExit(f"非目标 <item> #{idx + 1} 的 <enclosure url> 被意外修改。")
+
+with open(dst_path, "w", encoding="utf-8", newline="") as fh:
+    fh.write(updated)
+PY
+fi
+
+print_plan() {
+    local order=$1 key=$2 file=$3 content_type=$4 cache_control=$5
+    local size encoded_key
+    size=$(file_size_bytes "$file")
+    encoded_key="$(encode_object_key "$key")"
+    printf '[dry-run] #%d PUT %s/accounts/<account_id>/r2/buckets/%s/objects/%s | size=%s | Content-Type: %s | Cache-Control: %s | source=%s\n' \
+        "$order" "$api_base_url" "$bucket" "$encoded_key" "$size" "$content_type" "$cache_control" "$file"
+}
+
+if [[ "$dry_run" == true ]]; then
+    print_plan 1 "$dmg_key" "$dmg_path" "application/x-apple-diskimage" "$IMMUTABLE_CACHE_CONTROL"
+    print_plan 2 "$sha256_key" "$upload_sha256_path" "text/plain; charset=utf-8" "$IMMUTABLE_CACHE_CONTROL"
+    if [[ -n "$upload_appcast_path" ]]; then
+        print_plan 3 "$appcast_key" "$upload_appcast_path" "application/xml; charset=utf-8" "$POINTER_CACHE_CONTROL"
+        print_plan 4 "$latest_key" "$latest_json_path" "application/json; charset=utf-8" "$POINTER_CACHE_CONTROL"
+    else
+        echo "[dry-run] 跳过 appcast.xml（未提供或未检测到 appcast.xml）"
+        print_plan 3 "$latest_key" "$latest_json_path" "application/json; charset=utf-8" "$POINTER_CACHE_CONTROL"
+    fi
+    exit 0
+fi
+
+auth_header_file="$tmp_dir/auth.header"
+printf 'Authorization: Bearer %s\n' "$api_token" > "$auth_header_file"
+chmod 600 "$auth_header_file"
+
+curl_proto_args=()
+if [[ "$api_base_url" == https://* ]]; then
+    curl_proto_args=(--proto '=https')
+fi
+
+r2_put_object() {
+    local key=$1 file=$2 content_type=$3 cache_control=$4
+    local encoded_key url expected_size resp_headers resp_body http_code
+    local api_success="" result_size="" etag="" size_verified=false
+    local head_headers head_code head_length
+
+    encoded_key="$(encode_object_key "$key")"
+    url="${api_base_url}/accounts/${account_id}/r2/buckets/${bucket}/objects/${encoded_key}"
+    expected_size=$(file_size_bytes "$file")
+    (( expected_size <= MAX_R2_REST_BYTES )) || die "文件大小超过 Cloudflare R2 REST API 单文件限制（300 MiB）：key=${key} size=${expected_size}"
+    resp_headers="$tmp_dir/resp.headers"
+    resp_body="$tmp_dir/resp.body"
+
+    http_code=$(curl -sS ${curl_proto_args[@]+"${curl_proto_args[@]}"} \
+        --retry 3 --retry-delay 2 --max-time 600 \
+        --upload-file "$file" \
+        -H @"$auth_header_file" \
+        -H "Expect:" \
+        -H "Content-Type: $content_type" \
+        -H "Cache-Control: $cache_control" \
+        -D "$resp_headers" \
+        -o "$resp_body" \
+        -w '%{http_code}' \
+        "$url")
+
+    if [[ ! "$http_code" =~ ^2[0-9]{2}$ ]]; then
+        echo "上传 R2 失败：key=${key} HTTP=${http_code}" >&2
+        if [[ -s "$resp_body" ]]; then
+            cat "$resp_body" >&2
+            echo >&2
+        fi
+        exit 1
+    fi
+
+    if [[ -s "$resp_body" ]] && grep -q '^[[:space:]]*{' "$resp_body"; then
+        api_success=$(jq -r 'if has("success") then (.success | tostring) else "" end' "$resp_body" 2>/dev/null || true)
+        if [[ -n "$api_success" && "$api_success" != "true" ]]; then
+            echo "上传 R2 返回失败：key=${key}" >&2
+            cat "$resp_body" >&2
+            echo >&2
+            exit 1
+        fi
+        result_size=$(jq -r '.result.size // empty' "$resp_body" 2>/dev/null || true)
+        if [[ "$result_size" =~ ^[0-9]+$ ]]; then
+            if [[ "$result_size" != "$expected_size" ]]; then
+                die "上传 R2 大小不匹配：key=${key} 预期=${expected_size} 返回=${result_size}"
+            fi
+            size_verified=true
+        fi
+        etag=$(jq -r '.result.etag // empty' "$resp_body" 2>/dev/null || true)
+    fi
+
+    if [[ -z "$etag" && -f "$resp_headers" ]]; then
+        etag=$(awk 'tolower($0) ~ /^etag:/ {val=$0; sub(/^[^:]*:[[:space:]]*/, "", val); sub(/\r$/, "", val)} END {if (val != "") print val}' "$resp_headers")
+    fi
+
+    # 若 PUT 响应未带 ETag 且未返回 size，补充执行一次 HEAD 校验确保对象已落盘。
+    if [[ -z "$etag" && "$size_verified" == false ]]; then
+        head_headers="$tmp_dir/head.headers"
+        head_code=$(curl -sS -I ${curl_proto_args[@]+"${curl_proto_args[@]}"} \
+            --max-time 60 \
+            -H @"$auth_header_file" \
+            -D "$head_headers" \
+            -o /dev/null \
+            -w '%{http_code}' \
+            "$url")
+        if [[ "$head_code" =~ ^2[0-9]{2}$ ]]; then
+            head_length=$(awk 'tolower($0) ~ /^content-length:/ {val=$0; sub(/^[^:]*:[[:space:]]*/, "", val); sub(/\r$/, "", val)} END {if (val != "") print val}' "$head_headers")
+            if [[ "$head_length" =~ ^[0-9]+$ && "$head_length" != "$expected_size" ]]; then
+                die "HEAD 校验大小不匹配：key=${key} 预期=${expected_size} 返回=${head_length}"
+            fi
+            etag=$(awk 'tolower($0) ~ /^etag:/ {val=$0; sub(/^[^:]*:[[:space:]]*/, "", val); sub(/\r$/, "", val)} END {if (val != "") print val}' "$head_headers")
+        elif [[ "$head_code" == "405" && "$api_success" == "true" ]]; then
+            echo "提示：R2 API 不支持 HEAD 校验，已依据 PUT success=true 继续：${key}"
+        else
+            die "HEAD 校验失败：key=${key} HTTP=${head_code}"
+        fi
+    fi
+
+    echo "已上传 R2：${key} (${expected_size} bytes, HTTP ${http_code}${etag:+, ETag=${etag}})"
+}
+
+# 严格原子顺序：先上传不可变版本化产物，再更新可变指针（appcast.xml 与 latest.json）。
+r2_put_object "$dmg_key" "$dmg_path" "application/x-apple-diskimage" "$IMMUTABLE_CACHE_CONTROL"
+r2_put_object "$sha256_key" "$upload_sha256_path" "text/plain; charset=utf-8" "$IMMUTABLE_CACHE_CONTROL"
+
+if [[ -n "$upload_appcast_path" ]]; then
+    r2_put_object "$appcast_key" "$upload_appcast_path" "application/xml; charset=utf-8" "$POINTER_CACHE_CONTROL"
+else
+    echo "跳过 appcast.xml（本次发版未生成或未指定）。"
+fi
+
+r2_put_object "$latest_key" "$latest_json_path" "application/json; charset=utf-8" "$POINTER_CACHE_CONTROL"
+echo "R2 发布同步完成：${public_dmg_url}"
