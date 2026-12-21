@@ -40,7 +40,8 @@ fi
 /usr/bin/security set-key-partition-list -S apple-tool: -s -k "$(<"$directory/unlock")" "$keychain" >/dev/null
 
 fingerprint=$(/usr/bin/openssl x509 -in "$work/cert.pem" -noout -fingerprint -sha1 | cut -d= -f2 | tr -d ':')
-if ! /usr/bin/security find-identity -p codesigning "$keychain" | grep -Fq "$fingerprint"; then
+identities=$(/usr/bin/security find-identity -p codesigning "$keychain")
+if ! grep -Fq "$fingerprint" <<< "$identities"; then
     echo "请检查构建钥匙串中 $name 对应的私钥。" >&2
     exit 1
 fi

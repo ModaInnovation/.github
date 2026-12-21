@@ -87,19 +87,38 @@ else
     owned_sparkle="$sparkle"
 fi
 
+for critical_rel in "Contents" "Contents/MacOS" "Contents/Resources" "Contents/Frameworks" "Contents/Info.plist" "Contents/Resources/Sparkle-LICENSE.txt" "Contents/_CodeSignature"; do
+    if [[ -L "$unsigned_app/$critical_rel" ]]; then
+        echo "拒绝未签名应用中的关键符号链接路径：$critical_rel" >&2
+        exit 1
+    fi
+done
+
 app="$work/disk/${MODA_APP_NAME}.app"
 mkdir -p "$work/disk"
 ditto --noextattr --norsrc "$unsigned_app" "$app"
+
+for critical_rel in "Contents" "Contents/MacOS" "Contents/Resources" "Contents/Frameworks" "Contents/Info.plist" "Contents/Resources/Sparkle-LICENSE.txt" "Contents/_CodeSignature"; do
+    if [[ -L "$app/$critical_rel" ]]; then
+        echo "拒绝签名暂存应用中的关键符号链接路径：$critical_rel" >&2
+        exit 1
+    fi
+done
 
 if [[ "$refresh_info_plist" == true ]]; then
     rm -f -- "$app/Contents/Info.plist"
     cp -X "$MODA_INFO_PLIST" "$app/Contents/Info.plist"
 fi
 
-# 清理未签名产物中可能残留的旧签名与框架，始终从受信任的 Sparkle 归档重新嵌入。
+# 清理未签名产物中可能残留的旧签名、框架与许可证文件，始终从受信任的 Sparkle 归档重新嵌入。
 rm -rf -- "$app/Contents/_CodeSignature" "$app/Contents/Frameworks/Sparkle.framework"
 mkdir -p "$app/Contents/Frameworks" "$app/Contents/Resources"
+if [[ -L "$app/Contents/Frameworks" || -L "$app/Contents/Resources" ]]; then
+    echo "应用 Frameworks 或 Resources 目录异常为符号链接。" >&2
+    exit 1
+fi
 ditto --noextattr --norsrc --arch arm64 "$sparkle/Sparkle.framework" "$app/Contents/Frameworks/Sparkle.framework"
+rm -f -- "$app/Contents/Resources/Sparkle-LICENSE.txt"
 cp -X "$sparkle/LICENSE" "$app/Contents/Resources/Sparkle-LICENSE.txt"
 codesign --verify --strict --deep "$app/Contents/Frameworks/Sparkle.framework"
 

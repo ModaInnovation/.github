@@ -187,14 +187,28 @@ feed_host=$(parse_https_host "$feed") || { echo "无效的 SUFeedURL：$feed" >&
 
 expected_r2_url="${r2_base}/${r2_slug}/${tag}/${encoded_dmg}"
 expected_gh_url=""
+expected_custom_url=""
 is_github_feed=false
 if [[ "$feed_host" == "github.com" && "$feed" == */latest/download/appcast.xml ]]; then
     is_github_feed=true
     expected_gh_url="${feed%/latest/download/appcast.xml}/download/$tag/$dmg"
-elif [[ "$feed_host" == "modainnovation.com" && -n "${GITHUB_REPOSITORY:-${GH_REPO:-}}" ]]; then
-    repo_full="${GITHUB_REPOSITORY:-${GH_REPO:-}}"
-    expected_gh_url="https://github.com/${repo_full}/releases/download/${tag}/${encoded_dmg}"
+elif [[ "$feed_host" == "modainnovation.com" ]]; then
+    if [[ -n "${GITHUB_REPOSITORY:-${GH_REPO:-}}" ]]; then
+        repo_full="${GITHUB_REPOSITORY:-${GH_REPO:-}}"
+        expected_gh_url="https://github.com/${repo_full}/releases/download/${tag}/${encoded_dmg}"
+    fi
+    if [[ "$feed" == */latest/download/appcast.xml ]]; then
+        expected_custom_url="${feed%/latest/download/appcast.xml}/download/${tag}/${encoded_dmg}"
+    fi
 fi
+
+is_expected_enclosure_url() {
+    local candidate=$1
+    [[ "$candidate" == "$expected_r2_url" ]] && return 0
+    [[ -n "$expected_gh_url" && "$candidate" == "$expected_gh_url" ]] && return 0
+    [[ -n "$expected_custom_url" && "$candidate" == "$expected_custom_url" ]] && return 0
+    return 1
+}
 
 # 按用户实际访问的地址下载，严格校验 HTTPS 与最终跳转域名，并核对 SHA-256。
 check_download() {
@@ -222,7 +236,7 @@ check_download() {
 # 校验 R2 版（或自定义更新源）appcast.xml：验证 XML 结构、bundleIdentifier、版本、
 # enclosure URL 与使用 SUPublicEDKey 对整份 feed 的真实 Ed25519 密码学签名。
 check_r2_feed() {
-    local url=$1 final_url attempt enc_url enc_ver enc_sig enc_len enc_bundle url_ok
+    local url=$1 final_url attempt enc_url enc_ver enc_sig enc_len enc_bundle
     for attempt in {1..9}; do
         if final_url=$(curl -fsSL --proto '=https' --proto-redir '=https' --max-time 30 -w '%{url_effective}' "$url" -o "$work/appcast.xml"); then
             if ! validate_download_url "$final_url" "$feed_host" >/dev/null; then
@@ -235,13 +249,9 @@ check_r2_feed() {
                 enc_sig=$(xmllint --nonet --xpath 'string(/rss/channel/item[1]/enclosure/@*[local-name()="edSignature"])' "$work/appcast.xml" 2>/dev/null || true)
                 enc_len=$(xmllint --nonet --xpath 'string(/rss/channel/item[1]/enclosure/@length)' "$work/appcast.xml" 2>/dev/null || true)
                 enc_bundle=$(xmllint --nonet --xpath 'string(/rss/channel/*[local-name()="bundleIdentifier"])' "$work/appcast.xml" 2>/dev/null || true)
-                url_ok=false
-                if [[ "$enc_url" == "$expected_r2_url" || ( -n "$expected_gh_url" && "$enc_url" == "$expected_gh_url" ) ]]; then
-                    url_ok=true
-                fi
-                if [[ "$url_ok" == true && "$enc_ver" == "$version" && -n "$enc_sig" && "$enc_len" =~ ^[1-9][0-9]*$ ]]; then
-                    if [[ -n "$enc_bundle" && "$enc_bundle" != "$MODA_BUNDLE_ID" ]]; then
-                        echo "R2 appcast.xml bundleIdentifier 不匹配：预期=${MODA_BUNDLE_ID} 实际=${enc_bundle}" >&2
+                if is_expected_enclosure_url "$enc_url" && [[ "$enc_ver" == "$version" && -n "$enc_sig" && "$enc_len" =~ ^[1-9][0-9]*$ ]]; then
+                    if [[ -z "$enc_bundle" || "$enc_bundle" != "$MODA_BUNDLE_ID" ]]; then
+                        echo "R2 appcast.xml bundleIdentifier 缺失或不匹配：预期=${MODA_BUNDLE_ID} 实际=${enc_bundle:-<empty>}" >&2
                         return 1
                     fi
                     if ! verify_feed_ed25519 "$public_ed_key" "$work/appcast.xml"; then
@@ -261,13 +271,19 @@ check_r2_feed() {
 
 if [[ "$is_github_feed" == true ]]; then
     check_download "$feed" appcast.xml "$feed_host"
+    gh_bundle=$(xmllint --nonet --xpath 'string(/rss/channel/*[local-name()="bundleIdentifier"])' "$work/appcast.xml" 2>/dev/null || true)
+    if [[ -z "$gh_bundle" || "$gh_bundle" != "$MODA_BUNDLE_ID" ]]; then
+        echo "GitHub appcast.xml bundleIdentifier 缺失或不匹配：预期=${MODA_BUNDLE_ID} 实际=${gh_bundle:-<empty>}" >&2
+        exit 1
+    fi
+    verify_feed_ed25519 "$public_ed_key" "$work/appcast.xml"
 else
     check_r2_feed "$feed"
 fi
 
 url=$(xmllint --nonet --xpath 'string(/rss/channel/item[1]/enclosure/@url)' "$work/appcast.xml")
-if [[ "$url" != "$expected_r2_url" && ( -z "$expected_gh_url" || "$url" != "$expected_gh_url" ) ]]; then
-    echo "appcast.xml enclosure URL 不匹配预期（GitHub: ${expected_gh_url:-N/A} 或 R2: ${expected_r2_url}）：${url}" >&2
+if ! is_expected_enclosure_url "$url"; then
+    echo "appcast.xml enclosure URL 不匹配预期（GitHub: ${expected_gh_url:-N/A}，官网: ${expected_custom_url:-N/A} 或 R2: ${expected_r2_url}）：${url}" >&2
     exit 1
 fi
 check_download "$url" "$dmg"

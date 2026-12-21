@@ -95,13 +95,13 @@ jobs:
             echo "::error::inputs.infra_ref 必须为 40 位小写十六进制提交 SHA（实际：${INFRA_REF}）。" >&2
             exit 1
           fi
-          workflow_ref_suffix="${CALLABLE_WORKFLOW_REF##*@}"
-          if [[ -z "$CALLABLE_WORKFLOW_REF" || "$CALLABLE_WORKFLOW_REF" != *"@"* || "$workflow_ref_suffix" != "$INFRA_REF" ]]; then
-            echo "::error::inputs.infra_ref (${INFRA_REF}) 必须与被调用工作流 job.workflow_ref (${CALLABLE_WORKFLOW_REF}) 末尾 @<ref> 一致。" >&2
+          workflow_ref_expected="ModaInnovation/.github/.github/workflows/macos-ci.yml@${INFRA_REF}"
+          if [[ "$CALLABLE_WORKFLOW_REF" != "$workflow_ref_expected" ]]; then
+            echo "::error::job.workflow_ref (${CALLABLE_WORKFLOW_REF}) 必须精确等于 ${workflow_ref_expected}。" >&2
             exit 1
           fi
-          if [[ -n "$CALLABLE_WORKFLOW_SHA" && "$CALLABLE_WORKFLOW_SHA" != "$INFRA_REF" ]]; then
-            echo "::error::inputs.infra_ref (${INFRA_REF}) 与 job.workflow_sha (${CALLABLE_WORKFLOW_SHA}) 不一致。" >&2
+          if [[ "$CALLABLE_WORKFLOW_SHA" != "$INFRA_REF" ]]; then
+            echo "::error::job.workflow_sha (${CALLABLE_WORKFLOW_SHA}) 必须等于 inputs.infra_ref (${INFRA_REF})。" >&2
             exit 1
           fi
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6

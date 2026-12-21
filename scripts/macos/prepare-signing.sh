@@ -11,12 +11,25 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 source "$SCRIPT_DIR/lib.sh"
 moda_load_config
 
-if [[ "${GITHUB_ACTIONS:-}" == "true" && -n "${GITHUB_WORKSPACE:-}" ]]; then
-    ws_clean="${GITHUB_WORKSPACE%/}"
-    sd_clean="${MODA_SIGNING_DIR%/}"
-    if [[ "$sd_clean" == "$ws_clean" || "$sd_clean" == "$ws_clean/"* ]]; then
-        echo "CI 签名目录严禁位于 GITHUB_WORKSPACE 内：$MODA_SIGNING_DIR" >&2
+if [[ "${GITHUB_ACTIONS:-}" == "true" ]]; then
+    if [[ "$MODA_SIGNING_DIR" != /* || "$MODA_SIGNING_DIR" == *".."* ]]; then
+        echo "CI 签名目录必须为不含 .. 的绝对路径：$MODA_SIGNING_DIR" >&2
         exit 1
+    fi
+    if [[ -n "${GITHUB_WORKSPACE:-}" ]]; then
+        if ! python3 - "$GITHUB_WORKSPACE" "$MODA_SIGNING_DIR" <<'PY'
+import os
+import sys
+
+ws = os.path.realpath(sys.argv[1])
+sd = os.path.realpath(sys.argv[2])
+if sd == ws or sd.startswith(ws + os.sep):
+    raise SystemExit(1)
+PY
+        then
+            echo "CI 签名目录严禁位于 GITHUB_WORKSPACE 内：$MODA_SIGNING_DIR" >&2
+            exit 1
+        fi
     fi
 fi
 

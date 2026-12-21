@@ -520,7 +520,7 @@ NO_APPCAST_DIR="$TMP_DIR/no-appcast"
 mkdir -p "$NO_APPCAST_DIR"
 cp "$DMG" "$NO_APPCAST_DIR/modaBar-0.17.1-arm64.dmg"
 NO_APPCAST_OUT=$(bash "$UPLOAD_SCRIPT" --slug modabar --tag v0.17.1 --dmg "$NO_APPCAST_DIR/modaBar-0.17.1-arm64.dmg" --dry-run)
-if printf '%s' "$NO_APPCAST_OUT" | grep -q 'objects/modabar/appcast.xml'; then
+if grep -q 'objects/modabar/appcast.xml' <<< "$NO_APPCAST_OUT"; then
     fail "should not plan appcast.xml upload when absent"
 fi
 ORDER_NO_APPCAST=$(printf '%s\n' "$NO_APPCAST_OUT" | sed -n 's|^\[dry-run\] #[0-9]* PUT .*/objects/\([^ ]*\).*|\1|p' | paste -sd ',' -)
@@ -529,11 +529,12 @@ assert_eq "$ORDER_NO_APPCAST" \
     "order without appcast"
 pass "missing appcast.xml is skipped cleanly"
 
-# --- Test 7: [M1] verify-distribution.sh strict URL allowlist & real Ed25519 verification ---
+# --- Test 7: [M1/L3] verify-distribution.sh strict URL allowlist & real Ed25519 verification ---
 VERIFY_GH_REPO="$TMP_DIR/verify-gh-repo"
 VERIFY_R2_REPO="$TMP_DIR/verify-r2-repo"
+VERIFY_CUSTOM_REPO="$TMP_DIR/verify-custom-repo"
 VERIFY_WRONG_KEY_REPO="$TMP_DIR/verify-wrong-key-repo"
-mkdir -p "$VERIFY_GH_REPO/Resources" "$VERIFY_R2_REPO/Resources" "$VERIFY_WRONG_KEY_REPO/Resources" "$TMP_DIR/shims"
+mkdir -p "$VERIFY_GH_REPO/Resources" "$VERIFY_R2_REPO/Resources" "$VERIFY_CUSTOM_REPO/Resources" "$VERIFY_WRONG_KEY_REPO/Resources" "$TMP_DIR/shims"
 
 write_plist() {
     local dest=$1 feed_url=$2 pub_key=$3
@@ -553,10 +554,17 @@ EOF
 
 write_plist "$VERIFY_GH_REPO/Resources/Info.plist" "https://github.com/ModaInnovation/modabar/releases/latest/download/appcast.xml" "$PUB_KEY_B64"
 write_plist "$VERIFY_R2_REPO/Resources/Info.plist" "https://dl.modainnovation.com/modabar/appcast.xml" "$PUB_KEY_B64"
+write_plist "$VERIFY_CUSTOM_REPO/Resources/Info.plist" "https://modainnovation.com/modabar/releases/latest/download/appcast.xml" "$PUB_KEY_B64"
 write_plist "$VERIFY_WRONG_KEY_REPO/Resources/Info.plist" "https://dl.modainnovation.com/modabar/appcast.xml" "$ALT_PUB_KEY_B64"
 
 VERIFY_APPCAST_GH="$TMP_DIR/verify-appcast-gh.xml"
 VERIFY_APPCAST_R2="$TMP_DIR/verify-appcast-r2.xml"
+VERIFY_APPCAST_CUSTOM_UNSIGNED="$TMP_DIR/verify-appcast-custom-unsigned.xml"
+VERIFY_APPCAST_CUSTOM="$TMP_DIR/verify-appcast-custom.xml"
+VERIFY_APPCAST_NO_BUNDLE_UNSIGNED="$TMP_DIR/verify-appcast-no-bundle-unsigned.xml"
+VERIFY_APPCAST_NO_BUNDLE="$TMP_DIR/verify-appcast-no-bundle.xml"
+VERIFY_APPCAST_GH_NO_BUNDLE_UNSIGNED="$TMP_DIR/verify-appcast-gh-no-bundle-unsigned.xml"
+VERIFY_APPCAST_GH_NO_BUNDLE="$TMP_DIR/verify-appcast-gh-no-bundle.xml"
 VERIFY_APPCAST_BAD_URL="$TMP_DIR/verify-appcast-bad-url.xml"
 VERIFY_APPCAST_BAD_LEN_UNSIGNED="$TMP_DIR/verify-appcast-bad-len-unsigned.xml"
 VERIFY_APPCAST_BAD_LEN="$TMP_DIR/verify-appcast-bad-len.xml"
@@ -567,6 +575,12 @@ VERIFY_APPCAST_BAD_DMG_SIG="$TMP_DIR/verify-appcast-bad-dmg-sig.xml"
 
 sign_feed_xml "$PRIV_KEY_FILE" "$APPCAST" "$VERIFY_APPCAST_GH"
 cp "$SIGNED_R2_APPCAST" "$VERIFY_APPCAST_R2"
+sed 's|https://dl.modainnovation.com/modabar/v0.17.1/modaBar-0.17.1-arm64.dmg|https://modainnovation.com/modabar/releases/download/v0.17.1/modaBar-0.17.1-arm64.dmg|' "$UNSIGNED_R2_APPCAST" > "$VERIFY_APPCAST_CUSTOM_UNSIGNED"
+sign_feed_xml "$PRIV_KEY_FILE" "$VERIFY_APPCAST_CUSTOM_UNSIGNED" "$VERIFY_APPCAST_CUSTOM"
+grep -v 'bundleIdentifier' "$UNSIGNED_R2_APPCAST" > "$VERIFY_APPCAST_NO_BUNDLE_UNSIGNED"
+sign_feed_xml "$PRIV_KEY_FILE" "$VERIFY_APPCAST_NO_BUNDLE_UNSIGNED" "$VERIFY_APPCAST_NO_BUNDLE"
+grep -v 'bundleIdentifier' "$APPCAST" > "$VERIFY_APPCAST_GH_NO_BUNDLE_UNSIGNED"
+sign_feed_xml "$PRIV_KEY_FILE" "$VERIFY_APPCAST_GH_NO_BUNDLE_UNSIGNED" "$VERIFY_APPCAST_GH_NO_BUNDLE"
 [[ "$(sha256_of "$VERIFY_APPCAST_GH")" != "$(sha256_of "$VERIFY_APPCAST_R2")" ]] \
     || fail "test fixture requires distinct GH and R2 appcast digests"
 
@@ -605,7 +619,7 @@ case "$url" in
         cp "$MOCK_GH_APPCAST_FILE" "$out"
         printf '%s' "$url"
         ;;
-    https://dl.modainnovation.com/*appcast.xml)
+    https://dl.modainnovation.com/*appcast.xml|https://modainnovation.com/*appcast.xml)
         cp "$MOCK_R2_APPCAST_FILE" "$out"
         printf '%s' "$url"
         ;;
@@ -649,7 +663,23 @@ run_verify "$VERIFY_R2_REPO" "$VERIFY_APPCAST_GH" "$VERIFY_APPCAST_R2" \
     "https://dl.modainnovation.com/modabar/v0.17.1/modaBar-0.17.1-arm64.dmg" >/dev/null
 pass "verify-distribution accepts R2 SUFeedURL with real Ed25519 feed + DMG signature verification"
 
-# Negative Ed25519 cases (all must fail immediately without accepting tampered feeds/DMGs)
+run_verify "$VERIFY_CUSTOM_REPO" "$VERIFY_APPCAST_GH" "$VERIFY_APPCAST_CUSTOM" \
+    "https://dl.modainnovation.com/modabar/v0.17.1/modaBar-0.17.1-arm64.dmg" >/dev/null
+pass "verify-distribution accepts modainnovation.com fallback enclosure URL with Ed25519 verification"
+
+# Negative Ed25519 & bundleIdentifier cases (all must fail immediately)
+if run_verify "$VERIFY_GH_REPO" "$APPCAST" "$VERIFY_APPCAST_R2" \
+    "https://dl.modainnovation.com/modabar/v0.17.1/modaBar-0.17.1-arm64.dmg" >/dev/null 2>&1; then
+    fail "verify-distribution should reject unsigned GitHub appcast.xml"
+fi
+if run_verify "$VERIFY_GH_REPO" "$VERIFY_APPCAST_GH_NO_BUNDLE" "$VERIFY_APPCAST_R2" \
+    "https://dl.modainnovation.com/modabar/v0.17.1/modaBar-0.17.1-arm64.dmg" >/dev/null 2>&1; then
+    fail "verify-distribution should reject GitHub appcast.xml missing bundleIdentifier"
+fi
+if run_verify "$VERIFY_R2_REPO" "$VERIFY_APPCAST_GH" "$VERIFY_APPCAST_NO_BUNDLE" \
+    "https://dl.modainnovation.com/modabar/v0.17.1/modaBar-0.17.1-arm64.dmg" >/dev/null 2>&1; then
+    fail "verify-distribution should reject R2 appcast.xml missing bundleIdentifier"
+fi
 if run_verify "$VERIFY_R2_REPO" "$VERIFY_APPCAST_GH" "$UNSIGNED_R2_APPCAST" \
     "https://dl.modainnovation.com/modabar/v0.17.1/modaBar-0.17.1-arm64.dmg" >/dev/null 2>&1; then
     fail "verify-distribution should reject unsigned R2 appcast.xml"
