@@ -24,7 +24,7 @@ moda_load_config() {
     if [[ -z "${MODA_APP_NAME:-}" ]]; then
         MODA_APP_NAME=$(plutil -extract CFBundleName raw "$plist")
     fi
-    if [[ ! "$MODA_APP_NAME" =~ ^[A-Za-z0-9._-]+$ ]]; then
+    if [[ ! "$MODA_APP_NAME" =~ ^[A-Za-z0-9._-]+$ || "$MODA_APP_NAME" == *".."* ]]; then
         echo "无效的应用名称：$MODA_APP_NAME" >&2
         exit 1
     fi
@@ -32,6 +32,10 @@ moda_load_config() {
     MODA_BUNDLE_ID=$(plutil -extract CFBundleIdentifier raw "$plist")
     if [[ -z "$MODA_BUNDLE_ID" ]]; then
         echo "缺少 CFBundleIdentifier：$plist" >&2
+        exit 1
+    fi
+    if [[ ! "$MODA_BUNDLE_ID" =~ ^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)+$ ]]; then
+        echo "无效的 CFBundleIdentifier 格式：$MODA_BUNDLE_ID" >&2
         exit 1
     fi
 

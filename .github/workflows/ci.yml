@@ -1,0 +1,43 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Bash syntax check
+        run: bash -n scripts/macos/*.sh tests/*.sh
+      - name: ShellCheck
+        run: |
+          shellcheck --version
+          shellcheck -x -P scripts/macos scripts/macos/*.sh tests/*.sh
+
+  test:
+    runs-on: macos-15
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Bash syntax check
+        run: bash -n scripts/macos/*.sh tests/*.sh
+      - name: Run unit tests
+        run: |
+          for test_script in tests/*.sh; do
+            echo "=== Running $test_script ==="
+            bash "$test_script"
+          done

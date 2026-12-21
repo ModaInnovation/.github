@@ -88,7 +88,9 @@ reject "v$version" "$xml"
 reject v0.0.0 "$xml"
 
 sed "s|<title>${MODA_APP_NAME}</title>|<title>changed</title>|" "$xml" > "$work/changed.xml"
-! cmp -s "$xml" "$work/changed.xml"
+if cmp -s "$xml" "$work/changed.xml"; then
+    exit 1
+fi
 reject "$next" "$work/changed.xml"
 
 openssl rand -base64 32 | tr -d '\n' > "$work/sparkle.ed25519"

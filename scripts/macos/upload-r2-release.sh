@@ -13,6 +13,7 @@ DEFAULT_R2_BUCKET="moda-releases"
 DEFAULT_R2_PUBLIC_BASE_URL="https://dl.modainnovation.com"
 DEFAULT_CLOUDFLARE_API_BASE_URL="https://api.cloudflare.com/client/v4"
 MAX_R2_REST_BYTES=314572800 # Cloudflare R2 REST API 单文件上限 300 MiB
+MAX_ERROR_BODY_BYTES=500
 
 IMMUTABLE_CACHE_CONTROL="public, max-age=31536000, immutable"
 POINTER_CACHE_CONTROL="public, max-age=60, stale-while-revalidate=300"
@@ -40,6 +41,18 @@ EOF
 die() {
     echo "错误：$*" >&2
     exit 1
+}
+
+print_truncated_error_body() {
+    local path=$1 size
+    [[ -s "$path" ]] || return 0
+    size=$(file_size_bytes "$path")
+    head -c "$MAX_ERROR_BODY_BYTES" "$path" >&2
+    if (( size > MAX_ERROR_BODY_BYTES )); then
+        printf '\n...（响应体已截断，仅显示前 %d / %d 字节）\n' "$MAX_ERROR_BODY_BYTES" "$size" >&2
+    else
+        echo >&2
+    fi
 }
 
 file_size_bytes() {
@@ -107,6 +120,14 @@ api_base_url="${api_base_url%/}"
 if [[ ! "$api_base_url" =~ ^https://[^[:space:]]+$ ]]; then
     if [[ ! "$api_base_url" =~ ^http://(127\.0\.0\.1|localhost)(:[0-9]+)?(/[^[:space:]]*)?$ ]]; then
         die "无效的 API 基址（仅允许 https:// 或本地回环地址）：$api_base_url"
+    fi
+fi
+
+if [[ "${GITHUB_ACTIONS:-}" == "true" && "$api_base_url" != "$DEFAULT_CLOUDFLARE_API_BASE_URL" ]]; then
+    if [[ "${MODA_R2_TEST_ALLOW_LOOPBACK_API:-}" == "true" && "$api_base_url" =~ ^http://(127\.0\.0\.1|localhost)(:[0-9]+)?(/[^[:space:]]*)?$ ]]; then
+        :
+    else
+        die "在 GitHub Actions 环境中禁止使用非官方 Cloudflare API 基址（必须为 ${DEFAULT_CLOUDFLARE_API_BASE_URL}）：$api_base_url"
     fi
 fi
 
@@ -383,7 +404,7 @@ chmod 600 "$auth_header_file"
 
 curl_proto_args=()
 if [[ "$api_base_url" == https://* ]]; then
-    curl_proto_args=(--proto '=https')
+    curl_proto_args=(--proto '=https' --proto-redir '=https')
 fi
 
 r2_put_object() {
@@ -413,10 +434,7 @@ r2_put_object() {
 
     if [[ ! "$http_code" =~ ^2[0-9]{2}$ ]]; then
         echo "上传 R2 失败：key=${key} HTTP=${http_code}" >&2
-        if [[ -s "$resp_body" ]]; then
-            cat "$resp_body" >&2
-            echo >&2
-        fi
+        print_truncated_error_body "$resp_body"
         exit 1
     fi
 
@@ -424,8 +442,7 @@ r2_put_object() {
         api_success=$(jq -r 'if has("success") then (.success | tostring) else "" end' "$resp_body" 2>/dev/null || true)
         if [[ -n "$api_success" && "$api_success" != "true" ]]; then
             echo "上传 R2 返回失败：key=${key}" >&2
-            cat "$resp_body" >&2
-            echo >&2
+            print_truncated_error_body "$resp_body"
             exit 1
         fi
         result_size=$(jq -r '.result.size // empty' "$resp_body" 2>/dev/null || true)

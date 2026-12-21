@@ -1,5 +1,6 @@
 #!/bin/bash
 set -euo pipefail
+umask 077
 
 [[ "${RUNNER_ENVIRONMENT:-}" == github-hosted && "${RUNNER_OS:-}" == macOS ]] || exit 1
 
@@ -10,6 +11,7 @@ moda_load_config
 
 keychain="$MODA_SIGNING_DIR/${MODA_APP_NAME}.keychain-db"
 certificate="$RUNNER_TEMP/${MODA_APP_NAME}.cer"
+trap 'rm -f -- "$certificate"' EXIT
 identity=$(<"$MODA_SIGNING_DIR/identity.sha1")
 [[ "$identity" =~ ^[A-Fa-f0-9]{40}$ ]] || exit 1
 

@@ -49,7 +49,7 @@ case "$build_mode" in
         shopt -s nullglob
         for bundle in "$bin_dir"/*.bundle; do
             base=$(basename "$bundle")
-            rm -rf "$bundles_dir/$base"
+            rm -rf "${bundles_dir:?}/$base"
             ditto --noextattr --norsrc "$bundle" "$bundles_dir/$base"
         done
         shopt -u nullglob
