@@ -23,6 +23,8 @@ scripts/macos/
   appcast.sh                     # 挂载 DMG 校验、Ed25519 公私钥配对校验、生成并签发 appcast.xml 与 appcast-r2.xml
   publish.sh                     # Draft 发布、资产上传与 SHA-256 核对、转正 Latest
   upload-r2-release.sh           # 按统一 R2 契约原子同步 DMG、.sha256、appcast.xml 与 latest.json
+  update-product-index.sh        # 读取/验签 R2 hub/product-index.json，合并版本并 Ed25519 重签写回（含 412 重试与回读验签）
+  product-index-tool.swift       # 原生 Swift + CryptoKit 辅助工具（与 ModaKit 字节级兼容）
   test-release.sh                # 发布演练：Info.plist / .strings 语法检查 / 签名 / 负面用例 / 构建号防倒退
   verify-distribution.sh         # 公开下载验包（Sparkle 更新源 + DMG + 可选官网直链，兼容 GitHub 与 R2）
   local-release.sh               # 本机签名发布模式一键串联脚本
@@ -127,7 +129,8 @@ jobs:
 - `infra_ref`（**必填**）：与 `uses:` 中的 `@<commit-sha>` 保持一致。
 - 继承上述构建参数，另提供：`release_environment`（默认 `macos-release`）、`keychain_base64_secret`、`keychain_password_secret`、`sparkle_private_key_secret`、`signing_cert_sha256_secret`、`signing_cert_sha256`、`require_signing_cert_sha256`（默认 `true`）、`release_notes`。
 - Cloudflare R2 同步输入：`r2_bucket`（默认 `moda-releases`）、`r2_public_base_url`（默认 `https://dl.modainnovation.com`）、`r2_app_slug`（默认仓库名小写）、`r2_account_id_secret`（默认 `CLOUDFLARE_ACCOUNT_ID`）、`r2_api_token_secret`（默认 `CLOUDFLARE_R2_API_TOKEN`，兼容回退 `CLOUDFLARE_API_TOKEN`）、`require_r2_upload`（默认 `false`，未配置凭据时输出 warning 并跳过）。
-- 可选显式 Secrets：`KEYCHAIN_BASE64`、`KEYCHAIN_PASSWORD`、`SPARKLE_PRIVATE_KEY`、`SIGNING_CERT_SHA256`、`CLOUDFLARE_ACCOUNT_ID`、`CLOUDFLARE_R2_API_TOKEN`、`CLOUDFLARE_API_TOKEN`（同名查找优先取 `*_secret` 指定前缀名）。
+- Moda Hub 产品索引重签输入：`product_id`（留空跳过）、`product_display_name`、`product_summary`、`product_website_url`、`product_release_channel`（默认 `stable`）、`product_index_r2_key`（默认 `hub/product-index.json`）、`product_index_key_id`（默认 `moda-hub-v1`）、`product_index_fallback_url`（默认 `https://modainnovation.com/.well-known/moda/product-index.json`）、`product_index_signing_key_secret`（默认 `MODA_PRODUCT_INDEX_SIGNING_KEY`）、`require_product_index_update`（默认 `false`，缺配置或私钥时输出 warning 并跳过）。
+- 可选显式 Secrets：`KEYCHAIN_BASE64`、`KEYCHAIN_PASSWORD`、`SPARKLE_PRIVATE_KEY`、`SIGNING_CERT_SHA256`、`CLOUDFLARE_ACCOUNT_ID`、`CLOUDFLARE_R2_API_TOKEN`、`CLOUDFLARE_API_TOKEN`、`MODA_PRODUCT_INDEX_SIGNING_KEY`（同名查找优先取 `*_secret` 指定前缀名）。
 
 ### `macos-verify-distribution.yml` Inputs
 - `infra_ref`（**必填**）：与 `uses:` 中的 `@<commit-sha>` 保持一致。

@@ -103,6 +103,56 @@ on:
         type: boolean
         required: false
         default: false
+      product_id:
+        description: '可选：Moda Hub 产品稳定标识（如 moda.shot；留空时跳过更新产品索引）'
+        type: string
+        required: false
+        default: ''
+      product_display_name:
+        description: '可选：覆盖 Moda Hub 产品显示名称（留空从 Info.plist 或现有索引继承）'
+        type: string
+        required: false
+        default: ''
+      product_summary:
+        description: '可选：覆盖 Moda Hub 产品简介（留空保留现有索引值）'
+        type: string
+        required: false
+        default: ''
+      product_website_url:
+        description: '可选：覆盖 Moda Hub 产品官网 URL（留空保留现有索引值）'
+        type: string
+        required: false
+        default: ''
+      product_release_channel:
+        description: 'Moda Hub 产品发布通道'
+        type: string
+        required: false
+        default: 'stable'
+      product_index_r2_key:
+        description: 'Cloudflare R2 中 Moda Hub 产品索引对象键'
+        type: string
+        required: false
+        default: 'hub/product-index.json'
+      product_index_key_id:
+        description: 'Moda Hub 产品索引 Ed25519 签名密钥标识'
+        type: string
+        required: false
+        default: 'moda-hub-v1'
+      product_index_fallback_url:
+        description: 'R2 中尚无产品索引（404）时的初始化基线地址'
+        type: string
+        required: false
+        default: 'https://modainnovation.com/.well-known/moda/product-index.json'
+      product_index_signing_key_secret:
+        description: '使用 secrets: inherit 时在 Environment 中查找产品索引 Ed25519 私钥的 Secret 名称'
+        type: string
+        required: false
+        default: 'MODA_PRODUCT_INDEX_SIGNING_KEY'
+      require_product_index_update:
+        description: '是否强制要求更新并重签 Moda Hub 产品索引（默认 false，缺少配置或私钥时打印 warning 并跳过）'
+        type: boolean
+        required: false
+        default: false
       release_notes:
         description: 'GitHub Release 说明正文'
         type: string
@@ -143,6 +193,9 @@ on:
         required: false
       CLOUDFLARE_API_TOKEN:
         description: 'Cloudflare API Token（CLOUDFLARE_R2_API_TOKEN 未配置时的兼容回退）'
+        required: false
+      MODA_PRODUCT_INDEX_SIGNING_KEY:
+        description: 'Moda Hub 产品索引 Ed25519 签名私钥（支持 32 字节 Base64 或含 privateKeyBase64 的 JSON）'
         required: false
 
 jobs:
@@ -258,6 +311,7 @@ jobs:
             --public-base-url "$R2_PUBLIC_BASE_URL"
             --tag "$tag"
             --dmg "$dmg"
+            --staging-dir "$MODA_OUTPUT_DIR/r2-staging"
           )
           if [[ -n "$R2_APP_SLUG" ]]; then
             args+=(--slug "$R2_APP_SLUG")
@@ -271,3 +325,63 @@ jobs:
             args+=(--published-at "$published_at")
           fi
           bash _moda-infra/scripts/macos/upload-r2-release.sh "${args[@]}"
+      - name: Update signed Moda Hub product index in R2
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets[inputs.r2_account_id_secret] || secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_R2_API_TOKEN: ${{ secrets[inputs.r2_api_token_secret] || secrets.CLOUDFLARE_R2_API_TOKEN || secrets.CLOUDFLARE_API_TOKEN }}
+          MODA_PRODUCT_INDEX_SIGNING_KEY: ${{ secrets[inputs.product_index_signing_key_secret] || secrets.MODA_PRODUCT_INDEX_SIGNING_KEY }}
+          R2_BUCKET: ${{ inputs.r2_bucket }}
+          R2_PUBLIC_BASE_URL: ${{ inputs.r2_public_base_url }}
+          R2_APP_SLUG: ${{ inputs.r2_app_slug }}
+          PRODUCT_ID: ${{ inputs.product_id }}
+          PRODUCT_DISPLAY_NAME: ${{ inputs.product_display_name }}
+          PRODUCT_SUMMARY: ${{ inputs.product_summary }}
+          PRODUCT_WEBSITE_URL: ${{ inputs.product_website_url }}
+          PRODUCT_RELEASE_CHANNEL: ${{ inputs.product_release_channel }}
+          PRODUCT_INDEX_R2_KEY: ${{ inputs.product_index_r2_key }}
+          PRODUCT_INDEX_KEY_ID: ${{ inputs.product_index_key_id }}
+          PRODUCT_INDEX_FALLBACK_URL: ${{ inputs.product_index_fallback_url }}
+          REQUIRE_PRODUCT_INDEX_UPDATE: ${{ inputs.require_product_index_update }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          skip_or_fail() {
+            if [[ "${REQUIRE_PRODUCT_INDEX_UPDATE}" == "true" ]]; then
+              echo "::error::$1（require_product_index_update=true）。" >&2
+              exit 1
+            fi
+            echo "::warning::$1，跳过 Moda Hub 产品索引更新。"
+            exit 0
+          }
+          [[ -n "${PRODUCT_ID:-}" ]] || skip_or_fail "未配置 product_id"
+          [[ -n "${MODA_PRODUCT_INDEX_SIGNING_KEY:-}" ]] || skip_or_fail "缺少产品索引签名私钥 Secret（MODA_PRODUCT_INDEX_SIGNING_KEY）"
+          [[ -n "${CLOUDFLARE_ACCOUNT_ID:-}" && -n "${CLOUDFLARE_R2_API_TOKEN:-}" ]] || skip_or_fail "缺少 Cloudflare R2 凭据（CLOUDFLARE_ACCOUNT_ID / CLOUDFLARE_R2_API_TOKEN）"
+
+          version=$(plutil -extract CFBundleShortVersionString raw Resources/Info.plist)
+          tag="v$version"
+          dmg="$MODA_OUTPUT_DIR/${MODA_APP_NAME}-${version}-arm64.dmg"
+          app_bundle="$MODA_OUTPUT_DIR/${MODA_APP_NAME}.app"
+          latest_json="$MODA_OUTPUT_DIR/r2-staging/latest.json"
+
+          args=(
+            --bucket "$R2_BUCKET"
+            --r2-key "$PRODUCT_INDEX_R2_KEY"
+            --public-base-url "$R2_PUBLIC_BASE_URL"
+            --fallback-index-url "$PRODUCT_INDEX_FALLBACK_URL"
+            --key-id "$PRODUCT_INDEX_KEY_ID"
+            --product-id "$PRODUCT_ID"
+            --tag "$tag"
+            --dmg "$dmg"
+            --info-plist Resources/Info.plist
+          )
+          [[ -d "$app_bundle" ]] && args+=(--app "$app_bundle")
+          [[ -f "$latest_json" ]] && args+=(--latest-json "$latest_json")
+          [[ -n "$R2_APP_SLUG" ]] && args+=(--slug "$R2_APP_SLUG")
+          [[ -n "$PRODUCT_DISPLAY_NAME" ]] && args+=(--display-name "$PRODUCT_DISPLAY_NAME")
+          [[ -n "$PRODUCT_SUMMARY" ]] && args+=(--summary "$PRODUCT_SUMMARY")
+          [[ -n "$PRODUCT_WEBSITE_URL" ]] && args+=(--website-url "$PRODUCT_WEBSITE_URL")
+          [[ -n "$PRODUCT_RELEASE_CHANNEL" ]] && args+=(--release-channel "$PRODUCT_RELEASE_CHANNEL")
+          if [[ ! -f "$latest_json" ]]; then
+            published_at=$(gh release view "$tag" --json publishedAt --jq '.publishedAt // empty' 2>/dev/null || true)
+            [[ -n "$published_at" ]] && args+=(--published-at "$published_at")
+          fi
+          bash _moda-infra/scripts/macos/update-product-index.sh "${args[@]}"
