@@ -12,6 +12,7 @@ umask 077
 DEFAULT_R2_BUCKET="moda-releases"
 DEFAULT_R2_PUBLIC_BASE_URL="https://dl.modainnovation.com"
 DEFAULT_CLOUDFLARE_API_BASE_URL="https://api.cloudflare.com/client/v4"
+MAX_R2_REST_BYTES=314572800 # Cloudflare R2 REST API 单文件上限 300 MiB
 
 IMMUTABLE_CACHE_CONTROL="public, max-age=31536000, immutable"
 POINTER_CACHE_CONTROL="public, max-age=60, stale-while-revalidate=300"
@@ -101,7 +102,7 @@ public_base_url="${public_base_url%/}"
 api_base_url="${api_base_url%/}"
 
 [[ "$public_base_url" =~ ^https://[^[:space:]]+$ ]] || die "无效的公网基址（必须以 https:// 开头）：$public_base_url"
-[[ "$bucket" =~ ^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$ ]] || die "无效的 R2 桶名：$bucket"
+[[ "$bucket" =~ ^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$ ]] || die "无效的 R2 桶名：$bucket"
 
 if [[ ! "$api_base_url" =~ ^https://[^[:space:]]+$ ]]; then
     if [[ ! "$api_base_url" =~ ^http://(127\.0\.0\.1|localhost)(:[0-9]+)?(/[^[:space:]]*)?$ ]]; then
@@ -122,7 +123,7 @@ slug=$(printf '%s' "$slug" | tr '[:upper:]' '[:lower:]')
 [[ "$slug" =~ ^[a-z0-9][a-z0-9._-]*$ && "$slug" != *".."* ]] || die "无效的应用 slug：$slug"
 
 [[ -n "$tag" ]] || die "缺少发布标签（请通过 --tag 或 RELEASE_TAG 提供）。"
-[[ "$tag" != *"/"* && "$tag" != *".."* && ! "$tag" =~ [[:space:]] ]] || die "无效的发布标签：$tag"
+[[ "$tag" != "." && "$tag" != *"/"* && "$tag" != *".."* && ! "$tag" =~ [[:space:]] ]] || die "无效的发布标签：$tag"
 version="${tag#v}"
 [[ -n "$version" ]] || die "发布标签去掉 v 前缀后版本为空：$tag"
 
@@ -130,6 +131,7 @@ version="${tag#v}"
 dmg_filename="$(basename "$dmg_path")"
 dmg_size=$(file_size_bytes "$dmg_path")
 [[ "$dmg_size" =~ ^[1-9][0-9]*$ ]] || die "DMG 文件大小必须为正整数：$dmg_size"
+(( dmg_size <= MAX_R2_REST_BYTES )) || die "DMG 大小超过 Cloudflare R2 REST API 单文件限制（300 MiB）：${dmg_size} bytes"
 dmg_sha256=$(compute_sha256 "$dmg_path")
 [[ "$dmg_sha256" =~ ^[0-9a-f]{64}$ ]] || die "DMG SHA-256 格式无效：$dmg_sha256"
 
@@ -145,7 +147,9 @@ if [[ "$dry_run" == false ]]; then
     account_id="${CLOUDFLARE_ACCOUNT_ID:-}"
     api_token="${CLOUDFLARE_R2_API_TOKEN:-${CLOUDFLARE_API_TOKEN:-}}"
     [[ -n "$account_id" ]] || die "缺少环境变量 CLOUDFLARE_ACCOUNT_ID。"
+    [[ "$account_id" =~ ^[0-9a-fA-F]{32}$ ]] || die "CLOUDFLARE_ACCOUNT_ID 格式无效（应为 32 位十六进制）。"
     [[ -n "$api_token" ]] || die "缺少环境变量 CLOUDFLARE_R2_API_TOKEN（或兼容变量 CLOUDFLARE_API_TOKEN）。"
+    [[ "$api_token" != *$'\r'* && "$api_token" != *$'\n'* ]] || die "CLOUDFLARE_R2_API_TOKEN 包含非法换行符。"
     command -v curl >/dev/null 2>&1 || die "缺少 curl。"
 fi
 
@@ -202,20 +206,25 @@ jq -n \
     '{app: $app, tag: $tag, version: $version, asset: $asset, url: $url, sha256: $sha256, size: $size, publishedAt: $publishedAt}' \
     > "$latest_json_path"
 
-# 4. 改写 appcast.xml 的 enclosure url（若本次发版存在 appcast.xml）。
+# 4. 校验或改写 appcast.xml 的 enclosure url（优先自动检测已预签名的 appcast-r2.xml）。
 if [[ "$appcast_explicit" == true ]]; then
     [[ -f "$appcast_path" ]] || die "未找到指定的 appcast.xml：$appcast_path"
-elif [[ -z "$appcast_path" && -f "${dmg_dir}/appcast.xml" ]]; then
-    appcast_path="${dmg_dir}/appcast.xml"
+elif [[ -z "$appcast_path" ]]; then
+    if [[ -f "${dmg_dir}/appcast-r2.xml" ]]; then
+        appcast_path="${dmg_dir}/appcast-r2.xml"
+    elif [[ -f "${dmg_dir}/appcast.xml" ]]; then
+        appcast_path="${dmg_dir}/appcast.xml"
+    fi
 fi
 
 upload_appcast_path=""
 if [[ -n "$appcast_path" && -f "$appcast_path" ]]; then
-    command -v python3 >/dev/null 2>&1 || die "改写 appcast.xml 需要 python3。"
+    command -v python3 >/dev/null 2>&1 || die "处理 appcast.xml 需要 python3。"
     upload_appcast_path="${work_dir}/appcast.xml"
     python3 - "$appcast_path" "$upload_appcast_path" "$public_dmg_url" "$version" "$dmg_filename" <<'PY'
 import posixpath
 import re
+import shutil
 import sys
 import urllib.parse
 import xml.etree.ElementTree as ET
@@ -242,6 +251,24 @@ def item_enclosure_filename(item):
     parsed = urllib.parse.urlparse(url)
     return urllib.parse.unquote(posixpath.basename(parsed.path))
 
+def local_name(tag_or_attr):
+    return tag_or_attr.split("}", 1)[-1]
+
+def has_feed_signature(raw_xml, root):
+    for elem in root.iter():
+        ename = local_name(elem.tag)
+        if ename != "enclosure":
+            for attr in elem.attrib:
+                if local_name(attr) in ("feedSignature", "edSignature"):
+                    return True
+        if ename in ("feedSignature", "edSignature"):
+            return True
+    for comment in re.findall(r"<!--(.*?)-->", raw_xml, re.DOTALL):
+        lowered = comment.lower()
+        if "feedsignature" in lowered or "edsignature" in lowered or ("sparkle" in lowered and "sig" in lowered):
+            return True
+    return False
+
 target_idx = None
 if len(orig_items) == 1:
     target_idx = 0
@@ -259,6 +286,22 @@ else:
 if target_idx is None:
     raise SystemExit(
         f"appcast.xml 包含多个 <item>，但未找到匹配版本 {target_version} 或文件 {dmg_filename} 的条目。"
+    )
+
+target_enc = orig_items[target_idx].find("enclosure")
+if target_enc is None:
+    raise SystemExit("目标 <item> 中未找到 <enclosure>。")
+
+# 已指向目标 R2 URL 时原样按字节复制，确保全量 feed Ed25519 签名绝不被破坏。
+if target_enc.attrib.get("url") == new_url:
+    shutil.copyfile(src_path, dst_path)
+    raise SystemExit(0)
+
+# 若需要改写 URL 但输入已包含 Sparkle 全量 feed 签名，拒绝静默篡改。
+if has_feed_signature(original, orig_root):
+    raise SystemExit(
+        "拒绝改写已签名的 appcast.xml：修改 <enclosure url> 会破坏 Sparkle 全量 feed Ed25519 签名。"
+        "请在签名阶段预生成并签名指向目标 R2 URL 的 appcast-r2.xml 后再传入。"
     )
 
 item_matches = list(re.finditer(r"<item\b[^>]*>.*?</item>", original, re.DOTALL))
@@ -352,6 +395,7 @@ r2_put_object() {
     encoded_key="$(encode_object_key "$key")"
     url="${api_base_url}/accounts/${account_id}/r2/buckets/${bucket}/objects/${encoded_key}"
     expected_size=$(file_size_bytes "$file")
+    (( expected_size <= MAX_R2_REST_BYTES )) || die "文件大小超过 Cloudflare R2 REST API 单文件限制（300 MiB）：key=${key} size=${expected_size}"
     resp_headers="$tmp_dir/resp.headers"
     resp_body="$tmp_dir/resp.body"
 
@@ -395,7 +439,7 @@ r2_put_object() {
     fi
 
     if [[ -z "$etag" && -f "$resp_headers" ]]; then
-        etag=$(awk 'tolower($0) ~ /^etag:/ {sub(/^[^:]*:[[:space:]]*/, ""); sub(/\r$/, ""); print; exit}' "$resp_headers")
+        etag=$(awk 'tolower($0) ~ /^etag:/ {val=$0; sub(/^[^:]*:[[:space:]]*/, "", val); sub(/\r$/, "", val)} END {if (val != "") print val}' "$resp_headers")
     fi
 
     # 若 PUT 响应未带 ETag 且未返回 size，补充执行一次 HEAD 校验确保对象已落盘。
@@ -409,11 +453,11 @@ r2_put_object() {
             -w '%{http_code}' \
             "$url")
         if [[ "$head_code" =~ ^2[0-9]{2}$ ]]; then
-            head_length=$(awk 'tolower($0) ~ /^content-length:/ {sub(/^[^:]*:[[:space:]]*/, ""); sub(/\r$/, ""); print; exit}' "$head_headers")
+            head_length=$(awk 'tolower($0) ~ /^content-length:/ {val=$0; sub(/^[^:]*:[[:space:]]*/, "", val); sub(/\r$/, "", val)} END {if (val != "") print val}' "$head_headers")
             if [[ "$head_length" =~ ^[0-9]+$ && "$head_length" != "$expected_size" ]]; then
                 die "HEAD 校验大小不匹配：key=${key} 预期=${expected_size} 返回=${head_length}"
             fi
-            etag=$(awk 'tolower($0) ~ /^etag:/ {sub(/^[^:]*:[[:space:]]*/, ""); sub(/\r$/, ""); print; exit}' "$head_headers")
+            etag=$(awk 'tolower($0) ~ /^etag:/ {val=$0; sub(/^[^:]*:[[:space:]]*/, "", val); sub(/\r$/, "", val)} END {if (val != "") print val}' "$head_headers")
         elif [[ "$head_code" == "405" && "$api_success" == "true" ]]; then
             echo "提示：R2 API 不支持 HEAD 校验，已依据 PUT success=true 继续：${key}"
         else

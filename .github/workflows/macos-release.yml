@@ -212,6 +212,9 @@ jobs:
           REQUIRE_SIGNING_CERT_SHA256: ${{ inputs.require_signing_cert_sha256 }}
         run: bash _moda-infra/scripts/macos/prepare-signing.sh
       - name: 构建并校验应用、安装包和更新清单
+        env:
+          MODA_R2_PUBLIC_BASE_URL: ${{ inputs.r2_public_base_url }}
+          MODA_R2_APP_SLUG: ${{ inputs.r2_app_slug }}
         run: |
           bash _moda-infra/scripts/macos/release-version.sh "$GITHUB_REF_NAME" "$PREVIOUS_FEED"
           bash _moda-infra/scripts/macos/runner-signing.sh
@@ -259,7 +262,9 @@ jobs:
           if [[ -n "$R2_APP_SLUG" ]]; then
             args+=(--slug "$R2_APP_SLUG")
           fi
-          if [[ -f "$MODA_OUTPUT_DIR/appcast.xml" ]]; then
+          if [[ -f "$MODA_OUTPUT_DIR/appcast-r2.xml" ]]; then
+            args+=(--appcast "$MODA_OUTPUT_DIR/appcast-r2.xml")
+          elif [[ -f "$MODA_OUTPUT_DIR/appcast.xml" ]]; then
             args+=(--appcast "$MODA_OUTPUT_DIR/appcast.xml")
           fi
           if [[ -n "$published_at" ]]; then

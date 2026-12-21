@@ -20,7 +20,7 @@ scripts/macos/
   build.sh                       # 组装 .app / 图标 / 资源 / 扩展钩子 / Sparkle / 代码签名 / DMG
   ci-prepare.sh                  # 安全校验并复用 main 构建产物，或并行测试与编译
   release-version.sh             # 标签校验、旧 appcast 验签、Sparkle 构建号防倒退
-  appcast.sh                     # 挂载 DMG 校验、Ed25519 公私钥配对校验、生成并签发 appcast.xml
+  appcast.sh                     # 挂载 DMG 校验、Ed25519 公私钥配对校验、生成并签发 appcast.xml 与 appcast-r2.xml
   publish.sh                     # Draft 发布、资产上传与 SHA-256 核对、转正 Latest
   upload-r2-release.sh           # 按统一 R2 契约原子同步 DMG、.sha256、appcast.xml 与 latest.json
   test-release.sh                # 发布演练：Info.plist / .strings 语法检查 / 签名 / 负面用例 / 构建号防倒退
