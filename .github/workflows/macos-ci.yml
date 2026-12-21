@@ -59,7 +59,7 @@ on:
         required: false
         default: '/Applications/Xcode_26.3.app/Contents/Developer'
       infra_ref:
-        description: 'ModaInnovation/.github 共享脚本检出引用（必须显式锁定，与 uses 中的 @ref 一致）'
+        description: 'ModaInnovation/.github 共享脚本检出引用（必须显式锁定为 40 位小写 SHA，且与 uses 中的 @ref 一致）'
         type: string
         required: true
 
@@ -85,6 +85,25 @@ jobs:
       MODA_EXPECTED_FEED_URL: ${{ inputs.expected_feed_url }}
       MODA_WORKFLOW_FILE: ${{ inputs.workflow_file }}
     steps:
+      - name: 校验 infra_ref 与调用上下文
+        env:
+          INFRA_REF: ${{ inputs.infra_ref }}
+          CALLABLE_WORKFLOW_REF: ${{ job.workflow_ref }}
+          CALLABLE_WORKFLOW_SHA: ${{ job.workflow_sha }}
+        run: |
+          if [[ ! "$INFRA_REF" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::inputs.infra_ref 必须为 40 位小写十六进制提交 SHA（实际：${INFRA_REF}）。" >&2
+            exit 1
+          fi
+          workflow_ref_suffix="${CALLABLE_WORKFLOW_REF##*@}"
+          if [[ -z "$CALLABLE_WORKFLOW_REF" || "$CALLABLE_WORKFLOW_REF" != *"@"* || "$workflow_ref_suffix" != "$INFRA_REF" ]]; then
+            echo "::error::inputs.infra_ref (${INFRA_REF}) 必须与被调用工作流 job.workflow_ref (${CALLABLE_WORKFLOW_REF}) 末尾 @<ref> 一致。" >&2
+            exit 1
+          fi
+          if [[ -n "$CALLABLE_WORKFLOW_SHA" && "$CALLABLE_WORKFLOW_SHA" != "$INFRA_REF" ]]; then
+            echo "::error::inputs.infra_ref (${INFRA_REF}) 与 job.workflow_sha (${CALLABLE_WORKFLOW_SHA}) 不一致。" >&2
+            exit 1
+          fi
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
@@ -115,6 +134,9 @@ jobs:
           fi
           bash _moda-infra/scripts/macos/runner-signing.sh
           bash _moda-infra/scripts/macos/test-release.sh
+      - name: 清理临时签名目录
+        if: always()
+        run: rm -rf -- "${{ runner.temp }}/ci-signing"
       - name: 保存通过验证的主分支程序
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

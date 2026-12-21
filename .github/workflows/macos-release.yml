@@ -103,56 +103,6 @@ on:
         type: boolean
         required: false
         default: false
-      product_id:
-        description: '可选：Moda Hub 产品稳定标识（如 moda.shot；留空时跳过更新产品索引）'
-        type: string
-        required: false
-        default: ''
-      product_display_name:
-        description: '可选：覆盖 Moda Hub 产品显示名称（留空从 Info.plist 或现有索引继承）'
-        type: string
-        required: false
-        default: ''
-      product_summary:
-        description: '可选：覆盖 Moda Hub 产品简介（留空保留现有索引值）'
-        type: string
-        required: false
-        default: ''
-      product_website_url:
-        description: '可选：覆盖 Moda Hub 产品官网 URL（留空保留现有索引值）'
-        type: string
-        required: false
-        default: ''
-      product_release_channel:
-        description: '可选：覆盖 Moda Hub 产品发布通道（留空时已有产品保留原通道，新产品默认 stable）'
-        type: string
-        required: false
-        default: ''
-      product_index_r2_key:
-        description: 'Cloudflare R2 中 Moda Hub 产品索引对象键'
-        type: string
-        required: false
-        default: 'hub/product-index.json'
-      product_index_key_id:
-        description: 'Moda Hub 产品索引 Ed25519 签名密钥标识'
-        type: string
-        required: false
-        default: 'moda-hub-v1'
-      product_index_fallback_url:
-        description: 'R2 中尚无产品索引（404）时的初始化基线地址'
-        type: string
-        required: false
-        default: 'https://modainnovation.com/.well-known/moda/product-index.json'
-      product_index_signing_key_secret:
-        description: '使用 secrets: inherit 时在 Environment 中查找产品索引 Ed25519 私钥的 Secret 名称'
-        type: string
-        required: false
-        default: 'MODA_PRODUCT_INDEX_SIGNING_KEY'
-      require_product_index_update:
-        description: '是否强制要求更新并重签 Moda Hub 产品索引（默认 false，缺少配置或私钥时打印 warning 并跳过）'
-        type: boolean
-        required: false
-        default: false
       release_notes:
         description: 'GitHub Release 说明正文'
         type: string
@@ -169,7 +119,7 @@ on:
         required: false
         default: '/Applications/Xcode_26.3.app/Contents/Developer'
       infra_ref:
-        description: 'ModaInnovation/.github 共享脚本检出引用（必须显式锁定，与 uses 中的 @ref 一致）'
+        description: 'ModaInnovation/.github 共享脚本检出引用（必须显式锁定为 40 位小写 SHA，且与 uses 中的 @ref 一致）'
         type: string
         required: true
     secrets:
@@ -194,12 +144,114 @@ on:
       CLOUDFLARE_API_TOKEN:
         description: 'Cloudflare API Token（CLOUDFLARE_R2_API_TOKEN 未配置时的兼容回退）'
         required: false
-      MODA_PRODUCT_INDEX_SIGNING_KEY:
-        description: 'Moda Hub 产品索引 Ed25519 签名私钥（支持 32 字节 Base64 或含 privateKeyBase64 的 JSON）'
-        required: false
 
 jobs:
-  release:
+  # Job 1（无特权构建）：不绑定 release_environment，不接触任何签名/Sparkle/R2 Secrets。
+  # 仅负责编译/测试与组装未签名 .app（含 post_bundle_script），产出经 SHA-256 绑定的归档。
+  build:
+    runs-on: ${{ inputs.runs_on }}
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      # 仅用于 ci-prepare.sh --reuse 校验并复用 main 分支同提交构建产物。
+      actions: read
+    outputs:
+      unsigned_app_sha256: ${{ steps.pack_unsigned.outputs.sha256 }}
+    env:
+      DEVELOPER_DIR: ${{ inputs.developer_dir }}
+      GH_REPO: ${{ github.repository }}
+      MODA_INFRA_DIR: ${{ github.workspace }}/_moda-infra
+      MODA_OUTPUT_DIR: ${{ runner.temp }}/unsigned-build
+      MODA_APP_NAME: ${{ inputs.app_name }}
+      MODA_BUILD_MODE: ${{ inputs.build_mode }}
+      MODA_COMPILE_SCRIPT: ${{ inputs.compile_script }}
+      MODA_TEST_COMMAND: ${{ inputs.test_command }}
+      MODA_EXTRA_RESOURCES: ${{ inputs.extra_resources }}
+      MODA_POST_BUNDLE_SCRIPT: ${{ inputs.post_bundle_script }}
+      MODA_WORKFLOW_FILE: ${{ inputs.workflow_file }}
+    steps:
+      - name: 校验发布上下文与 infra_ref
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REPO_OWNER: ${{ github.repository_owner }}
+          INFRA_REF: ${{ inputs.infra_ref }}
+          CALLABLE_WORKFLOW_REF: ${{ job.workflow_ref }}
+          CALLABLE_WORKFLOW_SHA: ${{ job.workflow_sha }}
+        run: |
+          if [[ "$REF_TYPE" != "tag" ]]; then
+            echo "::error::macos-release.yml 仅允许在 tag 上下文触发（当前 ref_type=${REF_TYPE}）。" >&2
+            exit 1
+          fi
+          if [[ "$REPO_OWNER" != "ModaInnovation" ]]; then
+            echo "::error::macos-release.yml 仅允许在 ModaInnovation 组织仓库中执行（当前 owner=${REPO_OWNER}）。" >&2
+            exit 1
+          fi
+          if [[ ! "$INFRA_REF" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::inputs.infra_ref 必须为 40 位小写十六进制提交 SHA（实际：${INFRA_REF}）。" >&2
+            exit 1
+          fi
+          workflow_ref_suffix="${CALLABLE_WORKFLOW_REF##*@}"
+          if [[ -z "$CALLABLE_WORKFLOW_REF" || "$CALLABLE_WORKFLOW_REF" != *"@"* || "$workflow_ref_suffix" != "$INFRA_REF" ]]; then
+            echo "::error::inputs.infra_ref (${INFRA_REF}) 必须与被调用工作流 job.workflow_ref (${CALLABLE_WORKFLOW_REF}) 末尾 @<ref> 一致。" >&2
+            exit 1
+          fi
+          if [[ -n "$CALLABLE_WORKFLOW_SHA" && "$CALLABLE_WORKFLOW_SHA" != "$INFRA_REF" ]]; then
+            echo "::error::inputs.infra_ref (${INFRA_REF}) 与 job.workflow_sha (${CALLABLE_WORKFLOW_SHA}) 不一致。" >&2
+            exit 1
+          fi
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: ModaInnovation/.github
+          ref: ${{ inputs.infra_ref }}
+          path: _moda-infra
+          sparse-checkout: scripts/macos
+          sparse-checkout-cone-mode: true
+          fetch-depth: 1
+          persist-credentials: false
+      - name: 解析应用配置
+        run: bash _moda-infra/scripts/macos/resolve-env.sh >> "$GITHUB_ENV"
+      - name: 校验标签祖先关系
+        run: |
+          git merge-base --is-ancestor HEAD origin/main
+          test "$(git rev-parse HEAD)" = "$(git rev-parse "${GITHUB_REF}^{commit}")"
+      - name: 校验同一提交的主分支产物，未命中时重新测试和编译
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash _moda-infra/scripts/macos/ci-prepare.sh --reuse
+      - name: 组装未签名应用包（不含签名材料）
+        run: |
+          if [[ -x ./build.sh ]]; then
+            MODA_UNSIGNED_ONLY=1 ./build.sh --unsigned
+          else
+            bash _moda-infra/scripts/macos/build.sh --unsigned
+          fi
+      - name: 打包未签名产物并计算 SHA-256
+        id: pack_unsigned
+        run: |
+          archive_dir="$RUNNER_TEMP/unsigned-upload"
+          archive_name="${MODA_APP_SLUG}-unsigned-app.tar.gz"
+          mkdir -p "$archive_dir"
+          COPYFILE_DISABLE=1 tar -czf "$archive_dir/$archive_name" -C "$MODA_OUTPUT_DIR" "${MODA_APP_NAME}.app"
+          sha256=$(shasum -a 256 "$archive_dir/$archive_name" | awk '{print tolower($1)}')
+          [[ "$sha256" =~ ^[0-9a-f]{64}$ ]]
+          echo "sha256=$sha256" >> "$GITHUB_OUTPUT"
+      - name: 上传未签名应用产物
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ env.MODA_APP_SLUG }}-unsigned-app-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/unsigned-upload/${{ env.MODA_APP_SLUG }}-unsigned-app.tar.gz
+          retention-days: 1
+          if-no-files-found: error
+          overwrite: true
+
+  # Job 2（特权签名与发布）：绑定 release_environment，严禁执行调用方仓库任何脚本或测试，
+  # 仅下载并核对未签名产物 SHA-256，使用受信任共享脚本完成签名、DMG、appcast、Release 与 R2 发布。
+  sign-and-publish:
+    needs: build
     runs-on: ${{ inputs.runs_on }}
     timeout-minutes: 20
     environment: ${{ inputs.release_environment }}
@@ -208,22 +260,44 @@ jobs:
       cancel-in-progress: false
     permissions:
       contents: write
-      actions: read
     env:
       DEVELOPER_DIR: ${{ inputs.developer_dir }}
       GH_REPO: ${{ github.repository }}
       MODA_INFRA_DIR: ${{ github.workspace }}/_moda-infra
-      MODA_SIGNING_DIR: ${{ github.workspace }}/.build/signing
-      MODA_OUTPUT_DIR: ${{ github.workspace }}/.build/release
+      MODA_SIGNING_DIR: ${{ runner.temp }}/moda-signing
+      MODA_OUTPUT_DIR: ${{ runner.temp }}/moda-release
       MODA_APP_NAME: ${{ inputs.app_name }}
-      MODA_BUILD_MODE: ${{ inputs.build_mode }}
-      MODA_COMPILE_SCRIPT: ${{ inputs.compile_script }}
-      MODA_TEST_COMMAND: ${{ inputs.test_command }}
-      MODA_EXTRA_RESOURCES: ${{ inputs.extra_resources }}
-      MODA_POST_BUNDLE_SCRIPT: ${{ inputs.post_bundle_script }}
-      MODA_WORKFLOW_FILE: ${{ inputs.workflow_file }}
       MODA_RELEASE_NOTES: ${{ inputs.release_notes }}
     steps:
+      - name: 校验发布上下文与 infra_ref
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REPO_OWNER: ${{ github.repository_owner }}
+          INFRA_REF: ${{ inputs.infra_ref }}
+          CALLABLE_WORKFLOW_REF: ${{ job.workflow_ref }}
+          CALLABLE_WORKFLOW_SHA: ${{ job.workflow_sha }}
+        run: |
+          if [[ "$REF_TYPE" != "tag" ]]; then
+            echo "::error::macos-release.yml 仅允许在 tag 上下文触发（当前 ref_type=${REF_TYPE}）。" >&2
+            exit 1
+          fi
+          if [[ "$REPO_OWNER" != "ModaInnovation" ]]; then
+            echo "::error::macos-release.yml 仅允许在 ModaInnovation 组织仓库中执行（当前 owner=${REPO_OWNER}）。" >&2
+            exit 1
+          fi
+          if [[ ! "$INFRA_REF" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::inputs.infra_ref 必须为 40 位小写十六进制提交 SHA（实际：${INFRA_REF}）。" >&2
+            exit 1
+          fi
+          workflow_ref_suffix="${CALLABLE_WORKFLOW_REF##*@}"
+          if [[ -z "$CALLABLE_WORKFLOW_REF" || "$CALLABLE_WORKFLOW_REF" != *"@"* || "$workflow_ref_suffix" != "$INFRA_REF" ]]; then
+            echo "::error::inputs.infra_ref (${INFRA_REF}) 必须与被调用工作流 job.workflow_ref (${CALLABLE_WORKFLOW_REF}) 末尾 @<ref> 一致。" >&2
+            exit 1
+          fi
+          if [[ -n "$CALLABLE_WORKFLOW_SHA" && "$CALLABLE_WORKFLOW_SHA" != "$INFRA_REF" ]]; then
+            echo "::error::inputs.infra_ref (${INFRA_REF}) 与 job.workflow_sha (${CALLABLE_WORKFLOW_SHA}) 不一致。" >&2
+            exit 1
+          fi
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
@@ -252,10 +326,21 @@ jobs:
             gh release download --pattern appcast.xml --dir "$RUNNER_TEMP"
             echo "PREVIOUS_FEED=$RUNNER_TEMP/appcast.xml" >> "$GITHUB_ENV"
           fi
-      - name: 校验同一提交的主分支产物，未命中时重新测试和编译
+      - name: 下载未签名应用产物
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ env.MODA_APP_SLUG }}-unsigned-app-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/unsigned-download
+      - name: 严格校验未签名产物 SHA-256 并安全解包
         env:
-          GH_TOKEN: ${{ github.token }}
-        run: bash _moda-infra/scripts/macos/ci-prepare.sh --reuse
+          EXPECTED_SHA256: ${{ needs.build.outputs.unsigned_app_sha256 }}
+        run: |
+          archive="$RUNNER_TEMP/unsigned-download/${MODA_APP_SLUG}-unsigned-app.tar.gz"
+          unsigned_app=$(bash _moda-infra/scripts/macos/unpack-unsigned-app.sh \
+            --archive "$archive" \
+            --sha256 "$EXPECTED_SHA256" \
+            --dest "$RUNNER_TEMP/unsigned-app")
+          echo "MODA_UNSIGNED_APP=$unsigned_app" >> "$GITHUB_ENV"
       - name: 准备签名身份
         env:
           KEYCHAIN_BASE64: ${{ secrets[inputs.keychain_base64_secret] || secrets.KEYCHAIN_BASE64 }}
@@ -264,28 +349,26 @@ jobs:
           SIGNING_CERT_SHA256: ${{ secrets[inputs.signing_cert_sha256_secret] || secrets.SIGNING_CERT_SHA256 || inputs.signing_cert_sha256 }}
           REQUIRE_SIGNING_CERT_SHA256: ${{ inputs.require_signing_cert_sha256 }}
         run: bash _moda-infra/scripts/macos/prepare-signing.sh
-      - name: 构建并校验应用、安装包和更新清单
+      - name: 校验版本、签名打包并生成更新清单
         env:
           MODA_R2_PUBLIC_BASE_URL: ${{ inputs.r2_public_base_url }}
           MODA_R2_APP_SLUG: ${{ inputs.r2_app_slug }}
         run: |
           bash _moda-infra/scripts/macos/release-version.sh "$GITHUB_REF_NAME" "$PREVIOUS_FEED"
           bash _moda-infra/scripts/macos/runner-signing.sh
-          if [[ -x ./build.sh ]]; then
-            ./build.sh
-          else
-            bash _moda-infra/scripts/macos/build.sh
-          fi
+          bash _moda-infra/scripts/macos/sign-and-package.sh --unsigned-app "$MODA_UNSIGNED_APP" --refresh-info-plist
           bash _moda-infra/scripts/macos/appcast.sh
       - name: 清理签名文件
         if: always()
-        run: rm -rf -- "$MODA_SIGNING_DIR"
+        run: rm -rf -- "$MODA_SIGNING_DIR" "$RUNNER_TEMP/${MODA_APP_NAME}.cer"
       - name: 发布已校验的 GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
         run: bash _moda-infra/scripts/macos/publish.sh
       - name: Sync release assets to Cloudflare R2
         env:
+          CLOUDFLARE_API_BASE_URL: https://api.cloudflare.com/client/v4
+          MODA_R2_TEST_ALLOW_LOOPBACK_API: ''
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets[inputs.r2_account_id_secret] || secrets.CLOUDFLARE_ACCOUNT_ID }}
           CLOUDFLARE_R2_API_TOKEN: ${{ secrets[inputs.r2_api_token_secret] || secrets.CLOUDFLARE_R2_API_TOKEN || secrets.CLOUDFLARE_API_TOKEN }}
           R2_BUCKET: ${{ inputs.r2_bucket }}
@@ -325,68 +408,3 @@ jobs:
             args+=(--published-at "$published_at")
           fi
           bash _moda-infra/scripts/macos/upload-r2-release.sh "${args[@]}"
-      - name: Update signed Moda Hub product index in R2
-        env:
-          CLOUDFLARE_ACCOUNT_ID: ${{ secrets[inputs.r2_account_id_secret] || secrets.CLOUDFLARE_ACCOUNT_ID }}
-          CLOUDFLARE_R2_API_TOKEN: ${{ secrets[inputs.r2_api_token_secret] || secrets.CLOUDFLARE_R2_API_TOKEN || secrets.CLOUDFLARE_API_TOKEN }}
-          MODA_PRODUCT_INDEX_SIGNING_KEY: ${{ secrets[inputs.product_index_signing_key_secret] || secrets.MODA_PRODUCT_INDEX_SIGNING_KEY }}
-          R2_BUCKET: ${{ inputs.r2_bucket }}
-          R2_PUBLIC_BASE_URL: ${{ inputs.r2_public_base_url }}
-          R2_APP_SLUG: ${{ inputs.r2_app_slug }}
-          PRODUCT_ID: ${{ inputs.product_id }}
-          PRODUCT_DISPLAY_NAME: ${{ inputs.product_display_name }}
-          PRODUCT_SUMMARY: ${{ inputs.product_summary }}
-          PRODUCT_WEBSITE_URL: ${{ inputs.product_website_url }}
-          PRODUCT_RELEASE_CHANNEL: ${{ inputs.product_release_channel }}
-          PRODUCT_INDEX_R2_KEY: ${{ inputs.product_index_r2_key }}
-          PRODUCT_INDEX_KEY_ID: ${{ inputs.product_index_key_id }}
-          PRODUCT_INDEX_FALLBACK_URL: ${{ inputs.product_index_fallback_url }}
-          REQUIRE_PRODUCT_INDEX_UPDATE: ${{ inputs.require_product_index_update }}
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          skip_or_fail() {
-            if [[ "${REQUIRE_PRODUCT_INDEX_UPDATE}" == "true" ]]; then
-              echo "::error::$1（require_product_index_update=true）。" >&2
-              exit 1
-            fi
-            echo "::warning::$1，跳过 Moda Hub 产品索引更新。"
-            exit 0
-          }
-          [[ -n "${PRODUCT_ID:-}" ]] || skip_or_fail "未配置 product_id"
-          [[ -n "${MODA_PRODUCT_INDEX_SIGNING_KEY:-}" ]] || skip_or_fail "缺少产品索引签名私钥 Secret（MODA_PRODUCT_INDEX_SIGNING_KEY）"
-          [[ -n "${CLOUDFLARE_ACCOUNT_ID:-}" && -n "${CLOUDFLARE_R2_API_TOKEN:-}" ]] || skip_or_fail "缺少 Cloudflare R2 凭据（CLOUDFLARE_ACCOUNT_ID / CLOUDFLARE_R2_API_TOKEN）"
-
-          app_bundle="$MODA_OUTPUT_DIR/${MODA_APP_NAME}.app"
-          if [[ -f "$app_bundle/Contents/Info.plist" ]]; then
-            info_plist="$app_bundle/Contents/Info.plist"
-          else
-            info_plist="Resources/Info.plist"
-          fi
-          version=$(plutil -extract CFBundleShortVersionString raw "$info_plist")
-          tag="v$version"
-          dmg="$MODA_OUTPUT_DIR/${MODA_APP_NAME}-${version}-arm64.dmg"
-          latest_json="$MODA_OUTPUT_DIR/r2-staging/latest.json"
-
-          args=(
-            --bucket "$R2_BUCKET"
-            --r2-key "$PRODUCT_INDEX_R2_KEY"
-            --public-base-url "$R2_PUBLIC_BASE_URL"
-            --fallback-index-url "$PRODUCT_INDEX_FALLBACK_URL"
-            --key-id "$PRODUCT_INDEX_KEY_ID"
-            --product-id "$PRODUCT_ID"
-            --tag "$tag"
-            --dmg "$dmg"
-            --info-plist "$info_plist"
-          )
-          [[ -d "$app_bundle" ]] && args+=(--app "$app_bundle")
-          [[ -f "$latest_json" ]] && args+=(--latest-json "$latest_json")
-          [[ -n "$R2_APP_SLUG" ]] && args+=(--slug "$R2_APP_SLUG")
-          [[ -n "$PRODUCT_DISPLAY_NAME" ]] && args+=(--display-name "$PRODUCT_DISPLAY_NAME")
-          [[ -n "$PRODUCT_SUMMARY" ]] && args+=(--summary "$PRODUCT_SUMMARY")
-          [[ -n "$PRODUCT_WEBSITE_URL" ]] && args+=(--website-url "$PRODUCT_WEBSITE_URL")
-          [[ -n "$PRODUCT_RELEASE_CHANNEL" ]] && args+=(--release-channel "$PRODUCT_RELEASE_CHANNEL")
-          if [[ ! -f "$latest_json" ]]; then
-            published_at=$(gh release view "$tag" --json publishedAt --jq '.publishedAt // empty' 2>/dev/null || true)
-            [[ -n "$published_at" ]] && args+=(--published-at "$published_at")
-          fi
-          bash _moda-infra/scripts/macos/update-product-index.sh "${args[@]}"

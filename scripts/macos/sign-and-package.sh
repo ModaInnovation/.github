@@ -1,0 +1,139 @@
+#!/bin/bash
+set -euo pipefail
+
+# 可信签名与 DMG 打包脚本：
+# 接收已组装好的未签名 .app，在不执行调用方仓库任何脚本的前提下，
+# 嵌入校验过的 Sparkle.framework、执行代码签名、校验签名并打包为 DMG。
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+# shellcheck source=lib.sh
+source "$SCRIPT_DIR/lib.sh"
+moda_load_config
+
+usage() {
+    cat <<'EOF'
+用法: sign-and-package.sh --unsigned-app <path/to/App.app> [选项]
+
+选项:
+  --unsigned-app <path>   已组装的未签名 .app 路径（必填）
+  --sparkle-dir <path>    可选：已校验解压的 Sparkle 目录（未指定时自动调用 sparkle.sh）
+  --refresh-info-plist    可选：使用当前可信 $MODA_INFO_PLIST 覆盖 .app/Contents/Info.plist
+  -h, --help              显示帮助
+EOF
+}
+
+unsigned_app=""
+sparkle_dir=""
+refresh_info_plist=false
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --unsigned-app) unsigned_app=${2:?缺少 --unsigned-app 参数}; shift 2 ;;
+        --sparkle-dir) sparkle_dir=${2:?缺少 --sparkle-dir 参数}; shift 2 ;;
+        --refresh-info-plist) refresh_info_plist=true; shift ;;
+        -h|--help) usage; exit 0 ;;
+        *) echo "未知参数：$1" >&2; exit 1 ;;
+    esac
+done
+
+if [[ -z "$unsigned_app" ]]; then
+    echo "缺少 --unsigned-app 参数。" >&2
+    exit 1
+fi
+if [[ ! -d "$unsigned_app" || -L "$unsigned_app" ]]; then
+    echo "无效的未签名应用目录：$unsigned_app" >&2
+    exit 1
+fi
+
+src_executable="$unsigned_app/Contents/MacOS/${MODA_APP_NAME}"
+if [[ ! -f "$src_executable" || -L "$src_executable" ]]; then
+    echo "未签名应用中缺少合法可执行文件：$src_executable" >&2
+    exit 1
+fi
+[[ "$(lipo -archs "$src_executable")" == "arm64" ]] || {
+    echo "未签名应用可执行文件架构必须为 arm64：$src_executable" >&2
+    exit 1
+}
+
+output_dir="$MODA_OUTPUT_DIR"
+signing_dir="$MODA_SIGNING_DIR"
+identity="$MODA_SIGN_IDENTITY"
+keychain="$signing_dir/${MODA_APP_NAME}.keychain-db"
+
+if [[ -z "$identity" && ( ! -s "$signing_dir/identity.sha1" || ! -s "$keychain" || ! -s "$signing_dir/unlock" ) ]]; then
+    echo "首次构建请先运行 ./setup-signing.sh。" >&2
+    exit 1
+fi
+
+mkdir -p "$output_dir"
+work=$(mktemp -d "$output_dir/.${MODA_APP_NAME}-sign.XXXXXX")
+owned_sparkle=""
+cleanup() {
+    rm -rf -- "$work"
+    if [[ -n "$owned_sparkle" ]]; then
+        rm -rf -- "$owned_sparkle"
+    fi
+}
+trap cleanup EXIT
+
+if [[ -n "$sparkle_dir" ]]; then
+    if [[ ! -d "$sparkle_dir/Sparkle.framework" || ! -f "$sparkle_dir/LICENSE" ]]; then
+        echo "无效的 Sparkle 目录：$sparkle_dir" >&2
+        exit 1
+    fi
+    sparkle="$sparkle_dir"
+else
+    sparkle=$(bash "$SCRIPT_DIR/sparkle.sh")
+    owned_sparkle="$sparkle"
+fi
+
+app="$work/disk/${MODA_APP_NAME}.app"
+mkdir -p "$work/disk"
+ditto --noextattr --norsrc "$unsigned_app" "$app"
+
+if [[ "$refresh_info_plist" == true ]]; then
+    rm -f -- "$app/Contents/Info.plist"
+    cp -X "$MODA_INFO_PLIST" "$app/Contents/Info.plist"
+fi
+
+# 清理未签名产物中可能残留的旧签名与框架，始终从受信任的 Sparkle 归档重新嵌入。
+rm -rf -- "$app/Contents/_CodeSignature" "$app/Contents/Frameworks/Sparkle.framework"
+mkdir -p "$app/Contents/Frameworks" "$app/Contents/Resources"
+ditto --noextattr --norsrc --arch arm64 "$sparkle/Sparkle.framework" "$app/Contents/Frameworks/Sparkle.framework"
+cp -X "$sparkle/LICENSE" "$app/Contents/Resources/Sparkle-LICENSE.txt"
+codesign --verify --strict --deep "$app/Contents/Frameworks/Sparkle.framework"
+
+if [[ -n "$identity" ]]; then
+    codesign --force --options runtime --timestamp --sign "$identity" "$app"
+else
+    identity=$(<"$signing_dir/identity.sha1")
+    [[ "$identity" =~ ^[A-Fa-f0-9]{40}$ ]]
+    requirement="identifier \"${MODA_BUNDLE_ID}\" and certificate leaf = H\"${identity}\""
+    (
+        security unlock-keychain -p "$(<"$signing_dir/unlock")" "$keychain"
+        trap 'security lock-keychain "$keychain"' EXIT
+        codesign --force --timestamp=none --keychain "$keychain" --sign "$identity" \
+            -r="designated => $requirement" "$app"
+    )
+    codesign --verify --strict -R="$requirement" "$app"
+fi
+codesign --verify --strict --deep "$app"
+
+ln -s /Applications "$work/disk/Applications"
+version=$(plutil -extract CFBundleShortVersionString raw "$app/Contents/Info.plist")
+name="${MODA_APP_NAME}-${version}-arm64.dmg"
+hdiutil create -quiet -volname "$MODA_APP_NAME" -srcfolder "$work/disk" -format UDZO -fs HFS+ "$work/$name"
+hdiutil verify -quiet "$work/$name"
+
+if [[ -e "$output_dir/${MODA_APP_NAME}.app" ]]; then
+    mv "$output_dir/${MODA_APP_NAME}.app" "$work/previous.app"
+fi
+if ! mv "$app" "$output_dir/${MODA_APP_NAME}.app"; then
+    if [[ -d "$work/previous.app" ]]; then
+        mv "$work/previous.app" "$output_dir/${MODA_APP_NAME}.app"
+    fi
+    exit 1
+fi
+mv "$work/$name" "$output_dir/$name"
+echo "$output_dir/${MODA_APP_NAME}.app"
+echo "$output_dir/$name"

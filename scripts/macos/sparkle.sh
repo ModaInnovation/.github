@@ -17,7 +17,7 @@ case "${1:-}" in
         if [[ ! -f "$archive" ]]; then
             temp=$(mktemp .build/sparkle-zip.XXXXXX)
             trap 'rm -f "$temp"' EXIT
-            curl -fsSL --retry 2 --proto '=https' \
+            curl -fsSL --retry 2 --proto '=https' --proto-redir '=https' \
                 "https://github.com/sparkle-project/Sparkle/releases/download/${SPARKLE_VERSION}/Sparkle-for-Swift-Package-Manager.zip" \
                 -o "$temp"
             mv "$temp" "$archive"
@@ -45,7 +45,7 @@ work=$(mktemp -d .build/sparkle.XXXXXX)
 trap 'rm -rf "$work"' EXIT
 
 if [[ ! -f "$archive" ]]; then
-    curl --fail --silent --show-error --location --retry 2 --proto '=https' \
+    curl --fail --silent --show-error --location --retry 2 --proto '=https' --proto-redir '=https' \
         "https://github.com/sparkle-project/Sparkle/releases/download/${SPARKLE_VERSION}/Sparkle-${SPARKLE_VERSION}.tar.xz" \
         -o "$work/archive"
     mv "$work/archive" "$archive"

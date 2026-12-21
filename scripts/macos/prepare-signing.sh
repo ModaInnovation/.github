@@ -2,10 +2,23 @@
 set -euo pipefail
 umask 077
 
+if [[ "${GITHUB_ACTIONS:-}" == "true" && -z "${MODA_SIGNING_DIR:-}" && -n "${RUNNER_TEMP:-}" ]]; then
+    MODA_SIGNING_DIR="${RUNNER_TEMP}/moda-signing"
+fi
+
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 # shellcheck source=lib.sh
 source "$SCRIPT_DIR/lib.sh"
 moda_load_config
+
+if [[ "${GITHUB_ACTIONS:-}" == "true" && -n "${GITHUB_WORKSPACE:-}" ]]; then
+    ws_clean="${GITHUB_WORKSPACE%/}"
+    sd_clean="${MODA_SIGNING_DIR%/}"
+    if [[ "$sd_clean" == "$ws_clean" || "$sd_clean" == "$ws_clean/"* ]]; then
+        echo "CI 签名目录严禁位于 GITHUB_WORKSPACE 内：$MODA_SIGNING_DIR" >&2
+        exit 1
+    fi
+fi
 
 : "${KEYCHAIN_BASE64:?缺少签名钥匙串}"
 : "${KEYCHAIN_PASSWORD:?缺少钥匙串密码}"
@@ -17,8 +30,10 @@ if [[ "$require_sha256" != "false" ]]; then
 fi
 
 mkdir -p "$MODA_SIGNING_DIR"
+chmod 700 "$MODA_SIGNING_DIR"
 keychain="$MODA_SIGNING_DIR/${MODA_APP_NAME}.keychain-db"
 public_cer="$MODA_SIGNING_DIR/public.cer"
+trap 'rm -f -- "$public_cer"' EXIT
 
 printf '%s' "$KEYCHAIN_BASE64" | /usr/bin/base64 -D > "$keychain"
 printf '%s' "$KEYCHAIN_PASSWORD" > "$MODA_SIGNING_DIR/unlock"
@@ -40,4 +55,4 @@ if [[ -n "${SIGNING_CERT_SHA256:-}" ]]; then
 fi
 
 /usr/bin/openssl x509 -in "$public_cer" -noout -fingerprint -sha1 | cut -d= -f2 | tr -d ':' > "$MODA_SIGNING_DIR/identity.sha1"
-rm -f "$public_cer"
+rm -f -- "$public_cer"

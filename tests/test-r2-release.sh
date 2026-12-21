@@ -41,6 +41,45 @@ file_size() {
 
 ACCOUNT_ID="0123456789abcdef0123456789abcdef"
 
+# --- Real ephemeral Ed25519 keypair helpers (Swift CryptoKit, matching Sparkle 2.11.0 format) ---
+PRIV_KEY_FILE="$TMP_DIR/ed25519.priv"
+ALT_PRIV_KEY_FILE="$TMP_DIR/ed25519-alt.priv"
+PUB_KEY_B64=$(swift -e 'import Foundation
+import CryptoKit
+let k = Curve25519.Signing.PrivateKey()
+try k.rawRepresentation.base64EncodedData().write(to: URL(fileURLWithPath: CommandLine.arguments[1]))
+print(k.publicKey.rawRepresentation.base64EncodedString())' "$PRIV_KEY_FILE")
+ALT_PUB_KEY_B64=$(swift -e 'import Foundation
+import CryptoKit
+let k = Curve25519.Signing.PrivateKey()
+try k.rawRepresentation.base64EncodedData().write(to: URL(fileURLWithPath: CommandLine.arguments[1]))
+print(k.publicKey.rawRepresentation.base64EncodedString())' "$ALT_PRIV_KEY_FILE")
+
+sign_file_ed25519() {
+    local priv_file=$1 target_file=$2
+    swift -e 'import Foundation
+import CryptoKit
+let seed = try Data(contentsOf: URL(fileURLWithPath: CommandLine.arguments[1]))
+let key = try Curve25519.Signing.PrivateKey(rawRepresentation: Data(base64Encoded: seed)!)
+let payload = try Data(contentsOf: URL(fileURLWithPath: CommandLine.arguments[2]))
+let sig = try key.signature(for: payload)
+print(sig.base64EncodedString())' "$priv_file" "$target_file"
+}
+
+sign_feed_xml() {
+    local priv_file=$1 src_xml=$2 dst_xml=$3
+    swift -e 'import Foundation
+import CryptoKit
+let seed = try Data(contentsOf: URL(fileURLWithPath: CommandLine.arguments[1]))
+let key = try Curve25519.Signing.PrivateKey(rawRepresentation: Data(base64Encoded: seed)!)
+let xmlData = try Data(contentsOf: URL(fileURLWithPath: CommandLine.arguments[2]))
+let sig = try key.signature(for: xmlData).base64EncodedString()
+var out = xmlData
+let comment = "<!-- sparkle-signatures:\nedSignature: \(sig)\nlength: \(xmlData.count)\n-->\n"
+out.append(Data(comment.utf8))
+try out.write(to: URL(fileURLWithPath: CommandLine.arguments[3]))' "$priv_file" "$src_xml" "$dst_xml"
+}
+
 # --- Fixtures ---
 RELEASE_DIR="$TMP_DIR/release"
 mkdir -p "$RELEASE_DIR"
@@ -48,6 +87,7 @@ DMG="$RELEASE_DIR/modaBar-0.17.1-arm64.dmg"
 printf 'fake-dmg-payload-for-modabar-0.17.1-binary' > "$DMG"
 DMG_SHA=$(sha256_of "$DMG")
 DMG_SIZE=$(file_size "$DMG")
+DMG_EDSIG=$(sign_file_ed25519 "$PRIV_KEY_FILE" "$DMG")
 PUBLISHED_AT="2026-12-21T10:30:00Z"
 
 APPCAST="$RELEASE_DIR/appcast.xml"
@@ -62,7 +102,7 @@ cat > "$APPCAST" <<EOF
       <sparkle:version>42</sparkle:version>
       <sparkle:shortVersionString>0.17.1</sparkle:shortVersionString>
       <sparkle:minimumSystemVersion>15.0</sparkle:minimumSystemVersion>
-      <enclosure url="https://github.com/ModaInnovation/modabar/releases/download/v0.17.1/modaBar-0.17.1-arm64.dmg" length="${DMG_SIZE}" type="application/octet-stream" sparkle:edSignature="EDSIG_V0171_ABC123=="/>
+      <enclosure url="https://github.com/ModaInnovation/modabar/releases/download/v0.17.1/modaBar-0.17.1-arm64.dmg" length="${DMG_SIZE}" type="application/octet-stream" sparkle:edSignature="${DMG_EDSIG}"/>
     </item>
   </channel>
 </rss>
@@ -95,7 +135,7 @@ assert_eq "$(jq -r '.publishedAt' "$STAGING_1/latest.json")" "$PUBLISHED_AT" "la
 assert_eq "$(xmllint --nonet --xpath 'string(/rss/channel/item[1]/enclosure/@url)' "$STAGING_1/appcast.xml")" \
     "https://dl.modainnovation.com/modabar/v0.17.1/modaBar-0.17.1-arm64.dmg" "rewritten appcast enclosure url"
 assert_eq "$(xmllint --nonet --xpath 'string(/rss/channel/item[1]/enclosure/@*[local-name()="edSignature"])' "$STAGING_1/appcast.xml")" \
-    "EDSIG_V0171_ABC123==" "preserved sparkle:edSignature"
+    "$DMG_EDSIG" "preserved sparkle:edSignature"
 assert_eq "$(xmllint --nonet --xpath 'string(/rss/channel/item[1]/enclosure/@length)' "$STAGING_1/appcast.xml")" \
     "$DMG_SIZE" "preserved enclosure length"
 
@@ -105,12 +145,12 @@ assert_eq "$ORDER" \
     "dry-run upload order"
 pass "dry-run generates sha256, latest.json, rewrites unsigned appcast.xml and preserves EdDSA signature"
 
-# --- Test 2: [B1] pre-signed appcast-r2.xml preserved byte-for-byte; rewriting signed feed rejected ---
+# --- Test 2: pre-signed appcast-r2.xml preserved byte-for-byte; rewriting signed feed rejected ---
+UNSIGNED_R2_APPCAST="$TMP_DIR/appcast-r2-unsigned.xml"
 SIGNED_R2_APPCAST="$TMP_DIR/appcast-r2-signed.xml"
-cat > "$SIGNED_R2_APPCAST" <<EOF
+cat > "$UNSIGNED_R2_APPCAST" <<EOF
 <?xml version="1.0" encoding="utf-8"?>
-<!-- sparkle:edSignature="FEED_SIG_R2_FULL==" -->
-<rss version="2.0" xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle" sparkle:edSignature="FEED_SIG_R2_FULL==">
+<rss version="2.0" xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle">
   <channel>
     <title>modaBar</title>
     <sparkle:bundleIdentifier>com.modainnovation.modabar</sparkle:bundleIdentifier>
@@ -118,11 +158,12 @@ cat > "$SIGNED_R2_APPCAST" <<EOF
       <title>modaBar 0.17.1</title>
       <sparkle:version>42</sparkle:version>
       <sparkle:shortVersionString>0.17.1</sparkle:shortVersionString>
-      <enclosure url="https://dl.modainnovation.com/modabar/v0.17.1/modaBar-0.17.1-arm64.dmg" length="${DMG_SIZE}" type="application/octet-stream" sparkle:edSignature="DMG_SIG=="/>
+      <enclosure url="https://dl.modainnovation.com/modabar/v0.17.1/modaBar-0.17.1-arm64.dmg" length="${DMG_SIZE}" type="application/octet-stream" sparkle:edSignature="${DMG_EDSIG}"/>
     </item>
   </channel>
 </rss>
 EOF
+sign_feed_xml "$PRIV_KEY_FILE" "$UNSIGNED_R2_APPCAST" "$SIGNED_R2_APPCAST"
 SIGNED_R2_SHA=$(sha256_of "$SIGNED_R2_APPCAST")
 STAGING_SIGNED="$TMP_DIR/staging-signed"
 bash "$UPLOAD_SCRIPT" --slug modabar --tag v0.17.1 --dmg "$DMG" --appcast "$SIGNED_R2_APPCAST" --staging-dir "$STAGING_SIGNED" --dry-run >/dev/null
@@ -146,8 +187,7 @@ for sig_variant in attr comment elem; do
             sed 's|<rss version="2.0"|<rss version="2.0" sparkle:edSignature="FEED_SIG_ATTR=="|' "$APPCAST" > "$SIGNED_GH"
             ;;
         comment)
-            printf '<!-- sparkle:edSignature="FEED_SIG_COMMENT==" -->\n' > "$SIGNED_GH"
-            cat "$APPCAST" >> "$SIGNED_GH"
+            sign_feed_xml "$PRIV_KEY_FILE" "$APPCAST" "$SIGNED_GH"
             ;;
         elem)
             sed 's|<title>modaBar</title>|<title>modaBar</title><sparkle:feedSignature>FEED_SIG_ELEM==</sparkle:feedSignature>|' "$APPCAST" > "$SIGNED_GH"
@@ -189,7 +229,7 @@ assert_eq "$(xmllint --nonet --xpath 'string(/rss/channel/item[2]/enclosure/@*[l
     "OLD_SIG==" "multi-item kept older signature"
 pass "multi-item unsigned appcast rewrites only target version"
 
-# --- Test 4: input validation (sha256 mismatch, account id, newline token, dotted bucket, tag='.') ---
+# --- Test 4: input validation & GITHUB_ACTIONS CLOUDFLARE_API_BASE_URL locking ---
 CUSTOM_SHA_DIR="$TMP_DIR/custom-sha"
 mkdir -p "$CUSTOM_SHA_DIR"
 cp "$DMG" "$CUSTOM_SHA_DIR/modaBar-0.17.1-arm64.dmg"
@@ -213,7 +253,23 @@ if CLOUDFLARE_ACCOUNT_ID="$ACCOUNT_ID" CLOUDFLARE_R2_API_TOKEN=$'tok\r\nInjected
     bash "$UPLOAD_SCRIPT" --slug modabar --tag v0.17.1 --dmg "$DMG" >/dev/null 2>&1; then
     fail "expected newline in token to fail"
 fi
-pass "input validations reject mismatched sha256, dotted bucket, tag='.', bad account id, and newline token"
+
+# [H3] GITHUB_ACTIONS=true locks CLOUDFLARE_API_BASE_URL to https://api.cloudflare.com/client/v4
+if GITHUB_ACTIONS=true CLOUDFLARE_API_BASE_URL="https://evil.example.com/client/v4" MODA_R2_TEST_ALLOW_LOOPBACK_API="" \
+    bash "$UPLOAD_SCRIPT" --slug modabar --tag v0.17.1 --dmg "$DMG" --dry-run >/dev/null 2>&1; then
+    fail "expected custom HTTPS CLOUDFLARE_API_BASE_URL to be rejected under GITHUB_ACTIONS=true"
+fi
+if GITHUB_ACTIONS=true MODA_R2_TEST_ALLOW_LOOPBACK_API="" \
+    bash "$UPLOAD_SCRIPT" --api-base-url "http://127.0.0.1:18080/client/v4" --slug modabar --tag v0.17.1 --dmg "$DMG" --dry-run >/dev/null 2>&1; then
+    fail "expected loopback API URL without explicit test flag to be rejected under GITHUB_ACTIONS=true"
+fi
+if GITHUB_ACTIONS=true MODA_R2_TEST_ALLOW_LOOPBACK_API="true" \
+    bash "$UPLOAD_SCRIPT" --api-base-url "https://evil.example.com/client/v4" --slug modabar --tag v0.17.1 --dmg "$DMG" --dry-run >/dev/null 2>&1; then
+    fail "expected remote HTTPS API URL to remain rejected even when loopback test flag is set"
+fi
+GITHUB_ACTIONS=true CLOUDFLARE_API_BASE_URL="https://api.cloudflare.com/client/v4" MODA_R2_TEST_ALLOW_LOOPBACK_API="" \
+    bash "$UPLOAD_SCRIPT" --slug modabar --tag v0.17.1 --dmg "$DMG" --dry-run >/dev/null
+pass "input validations and GITHUB_ACTIONS CLOUDFLARE_API_BASE_URL lock pass"
 
 # --- Test 5: real HTTP upload against mock R2 REST API ---
 SPECIAL_DIR="$TMP_DIR/special"
@@ -280,6 +336,14 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(payload)
             return
+        if mode == "fail_huge_body":
+            payload = ("ERR_HEAD_" + ("X" * 1200) + "_TAIL_MARKER_DO_NOT_LEAK").encode()
+            self.send_response(500)
+            self.send_header("Content-Type", "text/plain")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+            return
         if mode == "success_false":
             payload = json.dumps({"success": False, "errors": [{"code": 1000, "message": "denied"}]}).encode()
             self.send_response(200)
@@ -332,6 +396,7 @@ MOCK_API="http://127.0.0.1:${MOCK_PORT}/client/v4"
 
 # 5a: normal upload with special chars + CLOUDFLARE_API_TOKEN fallback + trailing slash
 : > "$LOG_FILE"
+MODA_R2_TEST_ALLOW_LOOPBACK_API="true" \
 CLOUDFLARE_ACCOUNT_ID="$ACCOUNT_ID" \
 CLOUDFLARE_API_TOKEN="tok_fallback" \
 bash "$UPLOAD_SCRIPT" \
@@ -379,6 +444,7 @@ pass "mock R2 upload verifies order, raw slashes, segment encoding, headers, pay
 # 5b: HEAD verification fallback when PUT omits ETag and size
 : > "$LOG_FILE"
 printf 'head_fallback' > "$MOCK_MODE_FILE"
+MODA_R2_TEST_ALLOW_LOOPBACK_API="true" \
 CLOUDFLARE_ACCOUNT_ID="$ACCOUNT_ID" \
 CLOUDFLARE_R2_API_TOKEN="tok_r2" \
 bash "$UPLOAD_SCRIPT" \
@@ -408,7 +474,7 @@ pass "HEAD verification fallback runs when PUT omits ETag and size"
 # 5c: atomicity — when PUT returns success:false, stops before uploading pointers
 : > "$LOG_FILE"
 printf 'success_false' > "$MOCK_MODE_FILE"
-if CLOUDFLARE_ACCOUNT_ID="$ACCOUNT_ID" CLOUDFLARE_R2_API_TOKEN="tok_r2" \
+if MODA_R2_TEST_ALLOW_LOOPBACK_API="true" CLOUDFLARE_ACCOUNT_ID="$ACCOUNT_ID" CLOUDFLARE_R2_API_TOKEN="tok_r2" \
     bash "$UPLOAD_SCRIPT" --api-base-url "$MOCK_API" --slug "modabar" --tag "v0.17.1" --dmg "$DMG" >/dev/null 2>&1; then
     fail "expected success:false response to fail"
 fi
@@ -423,7 +489,7 @@ pass "upload aborts before pointers when DMG upload reports success=false"
 # 5d: atomicity — when DMG upload returns HTTP 500, stops before uploading sha256/appcast/latest
 : > "$LOG_FILE"
 printf 'fail_dmg' > "$MOCK_MODE_FILE"
-if CLOUDFLARE_ACCOUNT_ID="$ACCOUNT_ID" CLOUDFLARE_R2_API_TOKEN="tok_r2" \
+if MODA_R2_TEST_ALLOW_LOOPBACK_API="true" CLOUDFLARE_ACCOUNT_ID="$ACCOUNT_ID" CLOUDFLARE_R2_API_TOKEN="tok_r2" \
     bash "$UPLOAD_SCRIPT" --api-base-url "$MOCK_API" --slug "modabar" --tag "v0.17.1" --dmg "$DMG" >/dev/null 2>&1; then
     fail "expected HTTP 500 DMG upload to fail"
 fi
@@ -434,6 +500,20 @@ with open(sys.argv[1], encoding="utf-8") as fh:
 assert reqs and all(r["path"].endswith(".dmg") for r in reqs), reqs
 PY
 pass "upload aborts before pointers when DMG upload returns HTTP 500"
+
+# 5e: [L3] R2 error response body is truncated to 500 bytes on stderr
+printf 'fail_huge_body' > "$MOCK_MODE_FILE"
+ERR_CAPTURE="$TMP_DIR/huge.stderr"
+if MODA_R2_TEST_ALLOW_LOOPBACK_API="true" CLOUDFLARE_ACCOUNT_ID="$ACCOUNT_ID" CLOUDFLARE_R2_API_TOKEN="tok_r2" \
+    bash "$UPLOAD_SCRIPT" --api-base-url "$MOCK_API" --slug "modabar" --tag "v0.17.1" --dmg "$DMG" >/dev/null 2>"$ERR_CAPTURE"; then
+    fail "expected fail_huge_body to fail"
+fi
+grep -q 'ERR_HEAD_' "$ERR_CAPTURE" || fail "stderr missing start of error response"
+grep -q '响应体已截断' "$ERR_CAPTURE" || fail "stderr missing truncation marker"
+if grep -q '_TAIL_MARKER_DO_NOT_LEAK' "$ERR_CAPTURE"; then
+    fail "stderr leaked content past 500-byte truncation limit"
+fi
+pass "R2 API error response body is truncated to 500 bytes on stderr"
 
 # --- Test 6: no appcast.xml cleanly skips appcast ---
 NO_APPCAST_DIR="$TMP_DIR/no-appcast"
@@ -449,13 +529,14 @@ assert_eq "$ORDER_NO_APPCAST" \
     "order without appcast"
 pass "missing appcast.xml is skipped cleanly"
 
-# --- Test 7: [M1 & M2] verify-distribution.sh strict URL allowlist and distinct GitHub vs R2 appcast ---
+# --- Test 7: [M1] verify-distribution.sh strict URL allowlist & real Ed25519 verification ---
 VERIFY_GH_REPO="$TMP_DIR/verify-gh-repo"
 VERIFY_R2_REPO="$TMP_DIR/verify-r2-repo"
-mkdir -p "$VERIFY_GH_REPO/Resources" "$VERIFY_R2_REPO/Resources" "$TMP_DIR/shims"
+VERIFY_WRONG_KEY_REPO="$TMP_DIR/verify-wrong-key-repo"
+mkdir -p "$VERIFY_GH_REPO/Resources" "$VERIFY_R2_REPO/Resources" "$VERIFY_WRONG_KEY_REPO/Resources" "$TMP_DIR/shims"
 
 write_plist() {
-    local dest=$1 feed_url=$2
+    local dest=$1 feed_url=$2 pub_key=$3
     cat > "$dest" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -464,24 +545,40 @@ write_plist() {
   <key>CFBundleName</key><string>modaBar</string>
   <key>CFBundleIdentifier</key><string>com.modainnovation.modabar</string>
   <key>SUFeedURL</key><string>${feed_url}</string>
+  <key>SUPublicEDKey</key><string>${pub_key}</string>
 </dict>
 </plist>
 EOF
 }
 
-write_plist "$VERIFY_GH_REPO/Resources/Info.plist" "https://github.com/ModaInnovation/modabar/releases/latest/download/appcast.xml"
-write_plist "$VERIFY_R2_REPO/Resources/Info.plist" "https://dl.modainnovation.com/modabar/appcast.xml"
+write_plist "$VERIFY_GH_REPO/Resources/Info.plist" "https://github.com/ModaInnovation/modabar/releases/latest/download/appcast.xml" "$PUB_KEY_B64"
+write_plist "$VERIFY_R2_REPO/Resources/Info.plist" "https://dl.modainnovation.com/modabar/appcast.xml" "$PUB_KEY_B64"
+write_plist "$VERIFY_WRONG_KEY_REPO/Resources/Info.plist" "https://dl.modainnovation.com/modabar/appcast.xml" "$ALT_PUB_KEY_B64"
 
 VERIFY_APPCAST_GH="$TMP_DIR/verify-appcast-gh.xml"
 VERIFY_APPCAST_R2="$TMP_DIR/verify-appcast-r2.xml"
 VERIFY_APPCAST_BAD_URL="$TMP_DIR/verify-appcast-bad-url.xml"
+VERIFY_APPCAST_BAD_LEN_UNSIGNED="$TMP_DIR/verify-appcast-bad-len-unsigned.xml"
 VERIFY_APPCAST_BAD_LEN="$TMP_DIR/verify-appcast-bad-len.xml"
-cp "$APPCAST" "$VERIFY_APPCAST_GH"
+VERIFY_APPCAST_TAMPERED_FEED="$TMP_DIR/verify-appcast-tampered.xml"
+VERIFY_APPCAST_TRAILING="$TMP_DIR/verify-appcast-trailing.xml"
+VERIFY_APPCAST_BAD_DMG_SIG_UNSIGNED="$TMP_DIR/verify-appcast-bad-dmg-sig-unsigned.xml"
+VERIFY_APPCAST_BAD_DMG_SIG="$TMP_DIR/verify-appcast-bad-dmg-sig.xml"
+
+sign_feed_xml "$PRIV_KEY_FILE" "$APPCAST" "$VERIFY_APPCAST_GH"
 cp "$SIGNED_R2_APPCAST" "$VERIFY_APPCAST_R2"
 [[ "$(sha256_of "$VERIFY_APPCAST_GH")" != "$(sha256_of "$VERIFY_APPCAST_R2")" ]] \
     || fail "test fixture requires distinct GH and R2 appcast digests"
+
 sed 's|https://github.com/ModaInnovation/modabar/releases/download/v0.17.1/modaBar-0.17.1-arm64.dmg|https://evil.example.com/modaBar-0.17.1-arm64.dmg|' "$APPCAST" > "$VERIFY_APPCAST_BAD_URL"
-sed "s|length=\"${DMG_SIZE}\"|length=\"999999\"|" "$SIGNED_R2_APPCAST" > "$VERIFY_APPCAST_BAD_LEN"
+sed "s|length=\"${DMG_SIZE}\"|length=\"999999\"|" "$UNSIGNED_R2_APPCAST" > "$VERIFY_APPCAST_BAD_LEN_UNSIGNED"
+sign_feed_xml "$PRIV_KEY_FILE" "$VERIFY_APPCAST_BAD_LEN_UNSIGNED" "$VERIFY_APPCAST_BAD_LEN"
+sed 's|<title>modaBar 0.17.1</title>|<title>modaBar 0.17.1 tampered</title>|' "$VERIFY_APPCAST_R2" > "$VERIFY_APPCAST_TAMPERED_FEED"
+cp "$VERIFY_APPCAST_R2" "$VERIFY_APPCAST_TRAILING"
+printf '<!-- trailing-unsigned -->\n' >> "$VERIFY_APPCAST_TRAILING"
+ALT_DMG_SIG=$(sign_file_ed25519 "$ALT_PRIV_KEY_FILE" "$DMG")
+sed "s|sparkle:edSignature=\"${DMG_EDSIG}\"|sparkle:edSignature=\"${ALT_DMG_SIG}\"|" "$UNSIGNED_R2_APPCAST" > "$VERIFY_APPCAST_BAD_DMG_SIG_UNSIGNED"
+sign_feed_xml "$PRIV_KEY_FILE" "$VERIFY_APPCAST_BAD_DMG_SIG_UNSIGNED" "$VERIFY_APPCAST_BAD_DMG_SIG"
 
 cat > "$TMP_DIR/shims/gh" <<'SHIM'
 #!/bin/bash
@@ -512,7 +609,7 @@ case "$url" in
         cp "$MOCK_R2_APPCAST_FILE" "$out"
         printf '%s' "$url"
         ;;
-    https://modainnovation.com/modabar/download)
+    https://modainnovation.com/modabar/download*)
         cp "$MOCK_DMG_FILE" "$out"
         printf '%s' "$MOCK_REDIRECT_TARGET"
         ;;
@@ -525,37 +622,67 @@ SHIM
 chmod +x "$TMP_DIR/shims/curl"
 
 run_verify() {
-    local repo_dir=$1 gh_appcast=$2 r2_appcast=$3 redirect_target=$4
+    local repo_dir=$1 gh_appcast=$2 r2_appcast=$3 redirect_target=$4 extra_urls=${5:-https://modainnovation.com/modabar/download}
     (
-        cd "$repo_dir"
+        cd "$repo_dir" || exit 1
         PATH="$TMP_DIR/shims:$PATH" \
         GH_REPO="ModaInnovation/modabar" \
         MOCK_GH_APPCAST_FILE="$gh_appcast" \
         MOCK_R2_APPCAST_FILE="$r2_appcast" \
         MOCK_DMG_FILE="$DMG" \
         MOCK_REDIRECT_TARGET="$redirect_target" \
-        MODA_EXTRA_DOWNLOAD_URLS="https://modainnovation.com/modabar/download" \
+        MODA_EXTRA_DOWNLOAD_URLS="$extra_urls" \
         bash "$VERIFY_SCRIPT" v0.17.1
     )
 }
 
 run_verify "$VERIFY_GH_REPO" "$VERIFY_APPCAST_GH" "$VERIFY_APPCAST_R2" \
     "https://release-assets.githubusercontent.com/github-production-release-asset/123/modaBar-0.17.1-arm64.dmg" >/dev/null
-pass "verify-distribution accepts GitHub appcast + GitHub Releases redirect"
+pass "verify-distribution accepts signed GitHub appcast + GitHub Releases redirect + valid DMG Ed25519 signature"
 
 run_verify "$VERIFY_GH_REPO" "$VERIFY_APPCAST_GH" "$VERIFY_APPCAST_R2" \
     "https://dl.modainnovation.com/modabar/v0.17.1/modaBar-0.17.1-arm64.dmg" >/dev/null
-pass "verify-distribution accepts GitHub appcast + R2 redirect"
+pass "verify-distribution accepts signed GitHub appcast + R2 redirect"
 
 run_verify "$VERIFY_R2_REPO" "$VERIFY_APPCAST_GH" "$VERIFY_APPCAST_R2" \
     "https://dl.modainnovation.com/modabar/v0.17.1/modaBar-0.17.1-arm64.dmg" >/dev/null
-pass "verify-distribution accepts R2 SUFeedURL with distinct appcast SHA-256 + matching DMG"
+pass "verify-distribution accepts R2 SUFeedURL with real Ed25519 feed + DMG signature verification"
+
+# Negative Ed25519 cases (all must fail immediately without accepting tampered feeds/DMGs)
+if run_verify "$VERIFY_R2_REPO" "$VERIFY_APPCAST_GH" "$UNSIGNED_R2_APPCAST" \
+    "https://dl.modainnovation.com/modabar/v0.17.1/modaBar-0.17.1-arm64.dmg" >/dev/null 2>&1; then
+    fail "verify-distribution should reject unsigned R2 appcast.xml"
+fi
+if run_verify "$VERIFY_R2_REPO" "$VERIFY_APPCAST_GH" "$VERIFY_APPCAST_TAMPERED_FEED" \
+    "https://dl.modainnovation.com/modabar/v0.17.1/modaBar-0.17.1-arm64.dmg" >/dev/null 2>&1; then
+    fail "verify-distribution should reject tampered R2 appcast.xml"
+fi
+if run_verify "$VERIFY_R2_REPO" "$VERIFY_APPCAST_GH" "$VERIFY_APPCAST_TRAILING" \
+    "https://dl.modainnovation.com/modabar/v0.17.1/modaBar-0.17.1-arm64.dmg" >/dev/null 2>&1; then
+    fail "verify-distribution should reject R2 appcast.xml with trailing unsigned content"
+fi
+if run_verify "$VERIFY_WRONG_KEY_REPO" "$VERIFY_APPCAST_GH" "$VERIFY_APPCAST_R2" \
+    "https://dl.modainnovation.com/modabar/v0.17.1/modaBar-0.17.1-arm64.dmg" >/dev/null 2>&1; then
+    fail "verify-distribution should reject R2 appcast.xml signed by wrong Ed25519 key"
+fi
+if run_verify "$VERIFY_R2_REPO" "$VERIFY_APPCAST_GH" "$VERIFY_APPCAST_BAD_DMG_SIG" \
+    "https://dl.modainnovation.com/modabar/v0.17.1/modaBar-0.17.1-arm64.dmg" >/dev/null 2>&1; then
+    fail "verify-distribution should reject DMG with invalid sparkle:edSignature"
+fi
+pass "verify-distribution rejects unsigned, tampered, trailing-appended, wrong-key feeds and invalid DMG Ed25519 signatures"
 
 if run_verify "$VERIFY_R2_REPO" "$VERIFY_APPCAST_GH" "$VERIFY_APPCAST_BAD_LEN" \
     "https://dl.modainnovation.com/modabar/v0.17.1/modaBar-0.17.1-arm64.dmg" >/dev/null 2>&1; then
     fail "verify-distribution should reject R2 appcast with mismatched enclosure length"
 fi
 pass "verify-distribution rejects R2 appcast with mismatched enclosure length"
+
+# Globbing safety: '?' in query URL must not expand against local files
+touch "$VERIFY_R2_REPO/https:"
+run_verify "$VERIFY_R2_REPO" "$VERIFY_APPCAST_GH" "$VERIFY_APPCAST_R2" \
+    "https://dl.modainnovation.com/modabar/v0.17.1/modaBar-0.17.1-arm64.dmg" \
+    "https://modainnovation.com/modabar/download?v=1" >/dev/null
+pass "verify-distribution handles query URLs without pathname glob expansion"
 
 for bad_target in \
     "https://evil.example.com/modaBar-0.17.1-arm64.dmg" \
