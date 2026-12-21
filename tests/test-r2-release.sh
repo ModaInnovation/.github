@@ -626,6 +626,7 @@ run_verify() {
     (
         cd "$repo_dir" || exit 1
         PATH="$TMP_DIR/shims:$PATH" \
+        GITHUB_REPOSITORY="ModaInnovation/modabar" \
         GH_REPO="ModaInnovation/modabar" \
         MOCK_GH_APPCAST_FILE="$gh_appcast" \
         MOCK_R2_APPCAST_FILE="$r2_appcast" \
