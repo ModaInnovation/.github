@@ -68,12 +68,13 @@ jobs:
     uses: ModaInnovation/.github/.github/workflows/macos-release.yml@<commit-sha>
     with:
       build_mode: swiftpm
-      keychain_base64_secret: MODAPASTE_KEYCHAIN_BASE64
-      keychain_password_secret: MODAPASTE_KEYCHAIN_PASSWORD
-      sparkle_private_key_secret: SPARKLE_PRIVATE_KEY
-      signing_cert_sha256_secret: MODAPASTE_SIGNING_CERT_SHA256
+      signing_cert_sha256: '<64位小写SHA-256证书指纹>'
       infra_ref: <commit-sha>
-    secrets: inherit
+    secrets:
+      APP_KEYCHAIN_BASE64: ${{ secrets.MODAPASTE_KEYCHAIN_BASE64 }}
+      APP_KEYCHAIN_PASSWORD: ${{ secrets.MODAPASTE_KEYCHAIN_PASSWORD }}
+      SPARKLE_PRIVATE_KEY: ${{ secrets.SPARKLE_PRIVATE_KEY }}
+      MODA_R2_UPLOAD_TOKEN: ${{ secrets.MODA_R2_UPLOAD_TOKEN }}
 
   verify-downloads:
     needs: release
@@ -93,7 +94,8 @@ jobs:
   - `sign-and-publish` Job 绑定 `release_environment` 与 `contents: write`，严禁执行调用方仓库的任何 `./build.sh`、测试或 `post_bundle_script`；先严格校验未签名产物 SHA-256 并安全解包，仅在 `$RUNNER_TEMP/moda-signing`（`umask 077`）解包签名材料并在 `if: always()` 中清理，最后由受信任共享脚本完成代码签名、DMG 打包、Sparkle 签名、GitHub Release 发布与 R2 同步。
 - **上下文与基址锁定**：
   - `macos-release.yml` 内部强制要求 `github.ref_type == 'tag'` 且 `github.repository_owner == 'ModaInnovation'`。
-  - R2 上传步骤显式锁定 `CLOUDFLARE_API_BASE_URL=https://api.cloudflare.com/client/v4`，且 `upload-r2-release.sh` 在 `GITHUB_ACTIONS=true` 时拒绝任何非官方 API 基址。
+  - R2 上传优先使用按应用前缀隔离的上传代理令牌（`MODA_R2_UPLOAD_TOKEN`），工作流与 `upload-r2-release.sh` 双层严格锁定上传代理基址为 `https://notify.modainnovation.com/internal/r2`，拒绝任意其他外部域名；仅在未提供 `MODA_R2_UPLOAD_TOKEN` 时回退旧直传模式，并继续双层锁定 `CLOUDFLARE_API_BASE_URL=https://api.cloudflare.com/client/v4`。
+  - 认证令牌一律通过 `umask 077` / `chmod 600` 临时 header 文件传给 `curl`，严禁出现在命令行参数中，且强制 `--proto '=https' --proto-redir '=https'`。
 - **端到端 Ed25519 验签**：
   - `verify-distribution.sh` 从应用 `Resources/Info.plist` 提取 `SUPublicEDKey`，使用 macOS 原生 Swift CryptoKit 验证 R2 `appcast.xml` 的全量 feed 签名与 DMG `<enclosure>` 的 `sparkle:edSignature`。
 
@@ -112,18 +114,19 @@ jobs:
 - `Resources/*.lproj` 会在打包时自动复制，且 `test-release.sh` 会对其中所有 `*.strings` 自动执行 `plutil -lint -s` 和逐字节比对。
 - 仓库保留本地薄封装 `./build.sh` 与 `./setup-signing.sh` 时，CI 演练和无特权 `build` Job 会分别以完整模式或 `--unsigned` 模式调用，签名阶段完全收口到本仓库受信任的 `scripts/macos/sign-and-package.sh`。
 
-## Secrets 零迁移映射机制
+## 显式 Secrets 声明与 R2 上传代理
 
-`macos-release.yml` 同时支持两种密钥传递方式，既有 GitHub Environment（`macos-release`）中的前缀 Secret 无需重命名：
-
-1. **GitHub Environment Secrets（推荐，适配现有四仓）**：
-   GitHub Actions 不允许调用方 job 直接声明 `environment:`，因此无法在 caller 的 `secrets:` 块中直接读取 Environment Secret。调用方使用 `secrets: inherit`，并通过 `*_secret` 输入指定现有前缀名（如 `keychain_base64_secret: MODABAR_KEYCHAIN_BASE64`），`macos-release.yml` 在绑定 `environment: macos-release` 后按名称读取。
-2. **Repository / Organization Secrets 显式映射**：
-   若密钥存放在仓库或组织级 Secrets，也可在 caller 直接显式映射统一语义名称：`KEYCHAIN_BASE64`、`KEYCHAIN_PASSWORD`、`SPARKLE_PRIVATE_KEY`、`SIGNING_CERT_SHA256`。
+- `macos-ci.yml` 与 `macos-verify-distribution.yml` **不需要任何 Secrets**。
+- `macos-release.yml` 在 `on.workflow_call.secrets` 中显式声明以下 4 个核心发布 Secret（均为 `required: false`），调用方只需按需显式传入，无需传递多余凭据或桶级 Cloudflare R2 凭据：
+  - `APP_KEYCHAIN_BASE64`：应用正式签名钥匙串（Base64）。
+  - `APP_KEYCHAIN_PASSWORD`：应用正式签名钥匙串密码。
+  - `SPARKLE_PRIVATE_KEY`：Sparkle Ed25519 私钥。
+  - `MODA_R2_UPLOAD_TOKEN`：按应用前缀隔离的 R2 上传代理令牌，向锁定的上传代理地址 `https://notify.modainnovation.com/internal/r2` 依次上传 DMG、`.sha256`、`appcast.xml` 与 `latest.json`（`latest.json` 始终最后上传）。
+- **向后兼容过渡**：尚未切换为显式 Secrets 的存量调用方仍可通过 `keychain_base64_secret` / `keychain_password_secret` 等可选输入（默认空字符串）或旧直传凭据平滑过渡；当显式提供了 `APP_KEYCHAIN_BASE64` / `APP_KEYCHAIN_PASSWORD` / `MODA_R2_UPLOAD_TOKEN` 时始终优先使用新显式配置。
 
 ### 证书 SHA-256 指纹校验策略
 - `require_signing_cert_sha256` 默认 `true`（默认安全开启）。
-- 可通过 Secret（`SIGNING_CERT_SHA256` / `<PREFIX>_SIGNING_CERT_SHA256`）或非机密输入 `signing_cert_sha256` 传入（支持带冒号或纯 64 位十六进制）。
+- 可通过非机密输入 `signing_cert_sha256` 或显式 Secret `SIGNING_CERT_SHA256` 传入（支持带冒号或纯 64 位十六进制）。
 - 仅在存量仓库尚未录入指纹的过渡期，可显式设置 `require_signing_cert_sha256: false`。
 
 ## Inputs 与 Secrets 参考
@@ -143,9 +146,10 @@ jobs:
 
 ### `macos-release.yml` Inputs & Secrets
 - `infra_ref`（**必填**）：40 位小写 SHA，与 `uses:` 中的 `@<commit-sha>` 保持一致。
-- 继承上述构建参数，另提供：`release_environment`（默认 `macos-release`）、`keychain_base64_secret`、`keychain_password_secret`、`sparkle_private_key_secret`、`signing_cert_sha256_secret`、`signing_cert_sha256`、`require_signing_cert_sha256`（默认 `true`）、`release_notes`。
-- Cloudflare R2 同步输入：`r2_bucket`（默认 `moda-releases`）、`r2_public_base_url`（默认 `https://dl.modainnovation.com`）、`r2_app_slug`（默认仓库名小写）、`r2_account_id_secret`（默认 `CLOUDFLARE_ACCOUNT_ID`）、`r2_api_token_secret`（默认 `CLOUDFLARE_R2_API_TOKEN`，兼容回退 `CLOUDFLARE_API_TOKEN`）、`require_r2_upload`（默认 `false`，未配置凭据时输出 warning 并跳过）。
-- 可选显式 Secrets：`KEYCHAIN_BASE64`、`KEYCHAIN_PASSWORD`、`SPARKLE_PRIVATE_KEY`、`SIGNING_CERT_SHA256`、`CLOUDFLARE_ACCOUNT_ID`、`CLOUDFLARE_R2_API_TOKEN`、`CLOUDFLARE_API_TOKEN`（同名查找优先取 `*_secret` 指定前缀名）。
+- 继承上述构建参数，另提供：`release_environment`（默认 `macos-release`）、`signing_cert_sha256`、`require_signing_cert_sha256`（默认 `true`）、`release_notes`，以及仅用于旧调用方平滑迁移的可选输入 `keychain_base64_secret`、`keychain_password_secret`、`sparkle_private_key_secret`、`signing_cert_sha256_secret`（均默认空字符串）。
+- Cloudflare R2 同步输入：`r2_public_base_url`（默认 `https://dl.modainnovation.com`）、`r2_app_slug`（默认仓库名小写）、`require_r2_upload`（默认 `false`，未配置凭据时输出 warning 并跳过），以及仅用于旧直传模式兼容的 `r2_bucket`（默认 `moda-releases`）、`r2_account_id_secret`、`r2_api_token_secret`。
+- 推荐显式 Secrets：`APP_KEYCHAIN_BASE64`、`APP_KEYCHAIN_PASSWORD`、`SPARKLE_PRIVATE_KEY`、`MODA_R2_UPLOAD_TOKEN`（配合锁定代理地址 `https://notify.modainnovation.com/internal/r2`），以及可选 `SIGNING_CERT_SHA256`。
+- 向后兼容 Secrets（仅在未提供上述新显式 Secret 时作为回退）：`KEYCHAIN_BASE64`、`KEYCHAIN_PASSWORD`、`CLOUDFLARE_ACCOUNT_ID`、`CLOUDFLARE_R2_API_TOKEN`、`CLOUDFLARE_API_TOKEN`。
 
 ### `macos-verify-distribution.yml` Inputs
 - `infra_ref`（**必填**）：40 位小写 SHA，与 `uses:` 中的 `@<commit-sha>` 保持一致。

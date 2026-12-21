@@ -44,25 +44,25 @@ on:
         required: false
         default: 'macos.yml'
       keychain_base64_secret:
-        description: '使用 secrets: inherit 时在 Environment 中查找钥匙串 Base64 的 Secret 名称'
+        description: '兼容旧调用方：按名称查找钥匙串 Base64 的 Secret 名称（推荐改用显式 secrets.APP_KEYCHAIN_BASE64）'
         type: string
         required: false
-        default: 'KEYCHAIN_BASE64'
+        default: ''
       keychain_password_secret:
-        description: '使用 secrets: inherit 时在 Environment 中查找钥匙串密码的 Secret 名称'
+        description: '兼容旧调用方：按名称查找钥匙串密码的 Secret 名称（推荐改用显式 secrets.APP_KEYCHAIN_PASSWORD）'
         type: string
         required: false
-        default: 'KEYCHAIN_PASSWORD'
+        default: ''
       sparkle_private_key_secret:
-        description: '使用 secrets: inherit 时在 Environment 中查找 Sparkle 私钥的 Secret 名称'
+        description: '兼容旧调用方：按名称查找 Sparkle 私钥的 Secret 名称（推荐改用显式 secrets.SPARKLE_PRIVATE_KEY）'
         type: string
         required: false
-        default: 'SPARKLE_PRIVATE_KEY'
+        default: ''
       signing_cert_sha256_secret:
-        description: '使用 secrets: inherit 时在 Environment 中查找证书 SHA-256 指纹的 Secret 名称'
+        description: '兼容旧调用方：按名称查找证书 SHA-256 指纹的 Secret 名称（推荐改用 signing_cert_sha256 或显式 secrets.SIGNING_CERT_SHA256）'
         type: string
         required: false
-        default: 'SIGNING_CERT_SHA256'
+        default: ''
       signing_cert_sha256:
         description: '可选：非机密的正式签名证书 SHA-256 指纹（优先使用 Secret）'
         type: string
@@ -74,7 +74,7 @@ on:
         required: false
         default: true
       r2_bucket:
-        description: 'Cloudflare R2 发布产物桶名'
+        description: 'Cloudflare R2 发布产物桶名（仅旧直传模式使用）'
         type: string
         required: false
         default: 'moda-releases'
@@ -89,15 +89,15 @@ on:
         required: false
         default: ''
       r2_account_id_secret:
-        description: '使用 secrets: inherit 时在 Environment 中查找 Cloudflare Account ID 的 Secret 名称'
+        description: '兼容旧直传模式：按名称查找 Cloudflare Account ID 的 Secret 名称（推荐改用显式 secrets.MODA_R2_UPLOAD_TOKEN）'
         type: string
         required: false
-        default: 'CLOUDFLARE_ACCOUNT_ID'
+        default: ''
       r2_api_token_secret:
-        description: '使用 secrets: inherit 时在 Environment 中查找 Cloudflare R2 API Token 的 Secret 名称（兼容回退 CLOUDFLARE_API_TOKEN）'
+        description: '兼容旧直传模式：按名称查找 Cloudflare R2 API Token 的 Secret 名称（推荐改用显式 secrets.MODA_R2_UPLOAD_TOKEN）'
         type: string
         required: false
-        default: 'CLOUDFLARE_R2_API_TOKEN'
+        default: ''
       require_r2_upload:
         description: '是否强制要求完成 Cloudflare R2 上传（默认 false，未配置凭据时打印 warning 并跳过）'
         type: boolean
@@ -123,26 +123,35 @@ on:
         type: string
         required: true
     secrets:
-      KEYCHAIN_BASE64:
-        description: '正式签名钥匙串（Base64）；若 Secret 位于 Environment，调用方应使用 secrets: inherit'
+      APP_KEYCHAIN_BASE64:
+        description: '正式签名钥匙串（Base64，推荐显式传入）'
         required: false
-      KEYCHAIN_PASSWORD:
-        description: '正式签名钥匙串密码'
+      APP_KEYCHAIN_PASSWORD:
+        description: '正式签名钥匙串密码（推荐显式传入）'
         required: false
       SPARKLE_PRIVATE_KEY:
-        description: 'Sparkle Ed25519 私钥'
+        description: 'Sparkle Ed25519 私钥（推荐显式传入）'
+        required: false
+      MODA_R2_UPLOAD_TOKEN:
+        description: '按应用前缀隔离的 R2 上传代理令牌（推荐显式传入，优先于旧 Cloudflare R2 直传凭据）'
         required: false
       SIGNING_CERT_SHA256:
-        description: '正式签名证书 SHA-256 指纹'
+        description: '可选：正式签名证书 SHA-256 指纹（也可通过非机密输入 signing_cert_sha256 传入）'
+        required: false
+      KEYCHAIN_BASE64:
+        description: '兼容旧调用方：正式签名钥匙串（Base64）'
+        required: false
+      KEYCHAIN_PASSWORD:
+        description: '兼容旧调用方：正式签名钥匙串密码'
         required: false
       CLOUDFLARE_ACCOUNT_ID:
-        description: 'Cloudflare Account ID（用于同步发布产物至 R2）'
+        description: '兼容旧直传模式：Cloudflare Account ID'
         required: false
       CLOUDFLARE_R2_API_TOKEN:
-        description: 'Cloudflare R2 API Token（用于同步发布产物至 R2）'
+        description: '兼容旧直传模式：Cloudflare R2 API Token'
         required: false
       CLOUDFLARE_API_TOKEN:
-        description: 'Cloudflare API Token（CLOUDFLARE_R2_API_TOKEN 未配置时的兼容回退）'
+        description: '兼容旧直传模式：Cloudflare API Token（CLOUDFLARE_R2_API_TOKEN 未配置时的回退）'
         required: false
 
 jobs:
@@ -349,10 +358,10 @@ jobs:
       - name: 准备签名身份
         env:
           MODA_SIGNING_DIR: ${{ runner.temp }}/moda-signing
-          KEYCHAIN_BASE64: ${{ secrets[inputs.keychain_base64_secret] || secrets.KEYCHAIN_BASE64 }}
-          KEYCHAIN_PASSWORD: ${{ secrets[inputs.keychain_password_secret] || secrets.KEYCHAIN_PASSWORD }}
-          SPARKLE_KEY: ${{ secrets[inputs.sparkle_private_key_secret] || secrets.SPARKLE_PRIVATE_KEY }}
-          SIGNING_CERT_SHA256: ${{ secrets[inputs.signing_cert_sha256_secret] || secrets.SIGNING_CERT_SHA256 || inputs.signing_cert_sha256 }}
+          KEYCHAIN_BASE64: ${{ secrets.APP_KEYCHAIN_BASE64 || (inputs.keychain_base64_secret != '' && secrets[inputs.keychain_base64_secret]) || secrets.KEYCHAIN_BASE64 }}
+          KEYCHAIN_PASSWORD: ${{ secrets.APP_KEYCHAIN_PASSWORD || (inputs.keychain_password_secret != '' && secrets[inputs.keychain_password_secret]) || secrets.KEYCHAIN_PASSWORD }}
+          SPARKLE_KEY: ${{ secrets.SPARKLE_PRIVATE_KEY || (inputs.sparkle_private_key_secret != '' && secrets[inputs.sparkle_private_key_secret]) || '' }}
+          SIGNING_CERT_SHA256: ${{ (inputs.signing_cert_sha256_secret != '' && secrets[inputs.signing_cert_sha256_secret]) || secrets.SIGNING_CERT_SHA256 || inputs.signing_cert_sha256 }}
           REQUIRE_SIGNING_CERT_SHA256: ${{ inputs.require_signing_cert_sha256 }}
         run: bash _moda-infra/scripts/macos/prepare-signing.sh
       - name: 校验版本、签名打包并生成更新清单
@@ -374,22 +383,26 @@ jobs:
         run: bash _moda-infra/scripts/macos/publish.sh
       - name: Sync release assets to Cloudflare R2
         env:
+          MODA_R2_UPLOAD_PROXY_URL: https://notify.modainnovation.com/internal/r2
           CLOUDFLARE_API_BASE_URL: https://api.cloudflare.com/client/v4
           MODA_R2_TEST_ALLOW_LOOPBACK_API: ''
-          CLOUDFLARE_ACCOUNT_ID: ${{ secrets[inputs.r2_account_id_secret] || secrets.CLOUDFLARE_ACCOUNT_ID }}
-          CLOUDFLARE_R2_API_TOKEN: ${{ secrets[inputs.r2_api_token_secret] || secrets.CLOUDFLARE_R2_API_TOKEN || secrets.CLOUDFLARE_API_TOKEN }}
+          MODA_R2_UPLOAD_TOKEN: ${{ secrets.MODA_R2_UPLOAD_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ (inputs.r2_account_id_secret != '' && secrets[inputs.r2_account_id_secret]) || secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_R2_API_TOKEN: ${{ (inputs.r2_api_token_secret != '' && secrets[inputs.r2_api_token_secret]) || secrets.CLOUDFLARE_R2_API_TOKEN || secrets.CLOUDFLARE_API_TOKEN }}
           R2_BUCKET: ${{ inputs.r2_bucket }}
           R2_PUBLIC_BASE_URL: ${{ inputs.r2_public_base_url }}
           R2_APP_SLUG: ${{ inputs.r2_app_slug }}
           REQUIRE_R2_UPLOAD: ${{ inputs.require_r2_upload }}
           GH_TOKEN: ${{ github.token }}
         run: |
-          if [[ -z "${CLOUDFLARE_ACCOUNT_ID:-}" || -z "${CLOUDFLARE_R2_API_TOKEN:-}" ]]; then
+          if [[ -n "${MODA_R2_UPLOAD_TOKEN:-}" ]]; then
+            unset CLOUDFLARE_ACCOUNT_ID CLOUDFLARE_R2_API_TOKEN CLOUDFLARE_API_TOKEN
+          elif [[ -z "${CLOUDFLARE_ACCOUNT_ID:-}" || -z "${CLOUDFLARE_R2_API_TOKEN:-}" ]]; then
             if [[ "${REQUIRE_R2_UPLOAD}" == "true" ]]; then
-              echo "::error::缺少 Cloudflare R2 凭据（CLOUDFLARE_ACCOUNT_ID / CLOUDFLARE_R2_API_TOKEN），且 require_r2_upload=true。" >&2
+              echo "::error::缺少 R2 上传凭据（需配置 MODA_R2_UPLOAD_TOKEN，或旧直传凭据 CLOUDFLARE_ACCOUNT_ID + CLOUDFLARE_R2_API_TOKEN），且 require_r2_upload=true。" >&2
               exit 1
             fi
-            echo "::warning::未配置 Cloudflare R2 凭据（CLOUDFLARE_ACCOUNT_ID / CLOUDFLARE_R2_API_TOKEN），跳过 R2 同步上传。"
+            echo "::warning::未配置 R2 上传凭据（MODA_R2_UPLOAD_TOKEN 或旧直传凭据），跳过 R2 同步上传。"
             exit 0
           fi
           version=$(plutil -extract CFBundleShortVersionString raw Resources/Info.plist)
