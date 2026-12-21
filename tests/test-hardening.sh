@@ -436,17 +436,84 @@ for wf in wf_files:
 rel_text = open(os.path.join(root, ".github", "workflows", "macos-release.yml"), encoding="utf-8").read()
 for forbidden in ("product_index", "product-index", "product_id", "PRODUCT_INDEX", "update-product-index"):
     assert forbidden not in rel_text, f"macos-release.yml still contains {forbidden}"
+assert "MODA_R2_UPLOAD_PROXY_URL: https://notify.modainnovation.com/internal/r2" in rel_text
 assert "CLOUDFLARE_API_BASE_URL: https://api.cloudflare.com/client/v4" in rel_text
+assert "MODA_R2_TEST_ALLOW_LOOPBACK_API: ''" in rel_text
+assert "MODA_R2_UPLOAD_TOKEN: ${{ secrets.MODA_R2_UPLOAD_TOKEN }}" in rel_text
 assert "MODA_SIGNING_DIR: ${{ runner.temp }}/moda-signing" in rel_text
 assert 'MODA_SIGNING_DIR=$RUNNER_TEMP/moda-signing' in rel_text
 assert ".build/signing" not in rel_text, "macos-release.yml must never place signing dir inside workspace"
 assert "unsigned_app_artifact: ${{ steps.pack_unsigned.outputs.artifact_name }}" in rel_text
 assert "name: ${{ needs.build.outputs.unsigned_app_artifact }}" in rel_text
 assert "\n  build:\n" in rel_text and "\n  sign-and-publish:\n" in rel_text
+build_section = rel_text.split("\n  build:\n", 1)[1].split("\n  sign-and-publish:\n", 1)[0]
+assert "secrets." not in build_section and "secrets[" not in build_section, "build job must not access any secrets"
+assert "\n    environment:" not in build_section, "build job must not bind release_environment"
 sign_section = rel_text.split("\n  sign-and-publish:\n", 1)[1]
 assert "./build.sh" not in sign_section, "sign-and-publish must never invoke caller ./build.sh"
 assert "MODA_POST_BUNDLE_SCRIPT" not in sign_section, "sign-and-publish must never invoke post_bundle_script"
 assert "MODA_TEST_COMMAND" not in sign_section, "sign-and-publish must never invoke test_command"
+
+# 6b2: macos-release.yml explicit workflow_call.secrets & smooth fallback inputs
+wf_call_block = rel_text.split("\njobs:\n", 1)[0]
+assert "\n    secrets:\n" in wf_call_block, "macos-release.yml missing on.workflow_call.secrets"
+secrets_block = wf_call_block.split("\n    secrets:\n", 1)[1]
+for required_secret in (
+    "APP_KEYCHAIN_BASE64",
+    "APP_KEYCHAIN_PASSWORD",
+    "SPARKLE_PRIVATE_KEY",
+    "MODA_R2_UPLOAD_TOKEN",
+):
+    m = re.search(
+        rf"^      {required_secret}:\n(?:        [^\n]+\n)*?        required:\s*false\s*$",
+        secrets_block,
+        re.MULTILINE,
+    )
+    assert m, f"macos-release.yml must explicitly declare {required_secret} (required: false)"
+
+inputs_block = wf_call_block.split("\n    inputs:\n", 1)[1].split("\n    secrets:\n", 1)[0]
+for legacy_input in ("keychain_base64_secret", "keychain_password_secret"):
+    m = re.search(
+        rf"^      {legacy_input}:\n((?:        [^\n]+\n)+)",
+        inputs_block,
+        re.MULTILINE,
+    )
+    assert m, f"macos-release.yml missing {legacy_input} input"
+    body = m.group(1)
+    assert re.search(r"^\s+required:\s*false\s*$", body, re.MULTILINE), f"{legacy_input} must be required: false"
+    assert re.search(r"^\s+default:\s*''\s*$", body, re.MULTILINE), f"{legacy_input} must default to empty string"
+
+assert "KEYCHAIN_BASE64: ${{ secrets.APP_KEYCHAIN_BASE64 || (inputs.keychain_base64_secret != '' && secrets[inputs.keychain_base64_secret]) || secrets.KEYCHAIN_BASE64 }}" in sign_section
+assert "KEYCHAIN_PASSWORD: ${{ secrets.APP_KEYCHAIN_PASSWORD || (inputs.keychain_password_secret != '' && secrets[inputs.keychain_password_secret]) || secrets.KEYCHAIN_PASSWORD }}" in sign_section
+assert "SPARKLE_KEY: ${{ (inputs.sparkle_private_key_secret != '' && secrets[inputs.sparkle_private_key_secret]) || secrets.SPARKLE_PRIVATE_KEY || '' }}" in sign_section
+
+# macos-ci.yml and macos-verify-distribution.yml must not require any secrets
+for no_secret_wf in ("macos-ci.yml", "macos-verify-distribution.yml"):
+    t = open(os.path.join(root, ".github", "workflows", no_secret_wf), encoding="utf-8").read()
+    assert "\n    secrets:" not in t, f"{no_secret_wf} should not declare workflow_call.secrets"
+    assert "secrets." not in t and "secrets[" not in t, f"{no_secret_wf} should not reference secrets"
+
+# README.md must document Environment isolation mode, explicit secrets, and locked proxy URL
+readme_text = open(os.path.join(root, "README.md"), encoding="utf-8").read()
+for doc_token in (
+    "macos-release",
+    "APP_KEYCHAIN_BASE64",
+    "APP_KEYCHAIN_PASSWORD",
+    "SPARKLE_PRIVATE_KEY",
+    "MODA_R2_UPLOAD_TOKEN",
+    "https://notify.modainnovation.com/internal/r2",
+):
+    assert doc_token in readme_text, f"README.md missing documentation for {doc_token}"
+
+# upload-r2-release.sh static checks: umask 077, 0600 header file, no inline Authorization header on curl CLI
+upload_text = open(os.path.join(root, "scripts", "macos", "upload-r2-release.sh"), encoding="utf-8").read()
+assert "umask 077" in upload_text
+assert 'chmod 600 "$auth_header_file"' in upload_text
+assert '-H @"$auth_header_file"' in upload_text
+assert 'Authorization: Bearer' not in "\n".join(
+    line for line in upload_text.splitlines() if "-H " in line
+), "upload-r2-release.sh must never pass Authorization header directly on curl command line"
+assert "curl_proto_args=(--proto '=https' --proto-redir '=https')" in upload_text
 
 # 6c: [L2] All reusable workflows validate exact ModaInnovation/.github/.github/workflows/<file>@${INFRA_REF} and strict workflow_sha
 for name in ("macos-ci.yml", "macos-release.yml", "macos-verify-distribution.yml"):

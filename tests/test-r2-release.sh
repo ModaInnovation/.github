@@ -269,7 +269,62 @@ if GITHUB_ACTIONS=true MODA_R2_TEST_ALLOW_LOOPBACK_API="true" \
 fi
 GITHUB_ACTIONS=true CLOUDFLARE_API_BASE_URL="https://api.cloudflare.com/client/v4" MODA_R2_TEST_ALLOW_LOOPBACK_API="" \
     bash "$UPLOAD_SCRIPT" --slug modabar --tag v0.17.1 --dmg "$DMG" --dry-run >/dev/null
-pass "input validations and GITHUB_ACTIONS CLOUDFLARE_API_BASE_URL lock pass"
+
+# Proxy base URL exact locking: always reject external domains, query/fragment/double-slash,
+# and require MODA_R2_TEST_ALLOW_LOOPBACK_API=1/true unconditionally (even outside GITHUB_ACTIONS) for loopback
+for bad_proxy in \
+    "https://evil.example.com/internal/r2" \
+    "https://notify.modainnovation.com.evil.com/internal/r2" \
+    "https://notify.modainnovation.com@evil.com/internal/r2" \
+    "https://notify.modainnovation.com/internal/r2/extra" \
+    "https://notify.modainnovation.com/internal/r2?x=1" \
+    "https://notify.modainnovation.com/internal/r2#frag" \
+    "https://notify.modainnovation.com/internal/r2//" \
+    "https://notify.modainnovation.com/other" \
+    "http://notify.modainnovation.com/internal/r2" \
+    "http://127.0.0.1/internal/r2" \
+    "http://localhost:18080/internal/r2" \
+    "http://127.0.0.1:18080@evil.com/internal/r2" \
+    "http://127.0.0.1:18080/internal/r2?x=1" \
+    "http://127.0.0.1:18080/internal/r2#frag" \
+    "http://127.0.0.1:18080/internal/r2//" \
+    "http://127.0.0.1:18080/internal//r2"; do
+    if GITHUB_ACTIONS=true MODA_R2_UPLOAD_TOKEN="tok_proxy" MODA_R2_UPLOAD_PROXY_URL="$bad_proxy" MODA_R2_TEST_ALLOW_LOOPBACK_API="" \
+        bash "$UPLOAD_SCRIPT" --slug modabar --tag v0.17.1 --dmg "$DMG" --dry-run >/dev/null 2>&1; then
+        fail "expected proxy URL to be rejected under GITHUB_ACTIONS=true: $bad_proxy"
+    fi
+    if GITHUB_ACTIONS=true MODA_R2_UPLOAD_TOKEN="tok_proxy" MODA_R2_UPLOAD_PROXY_URL="$bad_proxy" MODA_R2_TEST_ALLOW_LOOPBACK_API="1" \
+        bash "$UPLOAD_SCRIPT" --slug modabar --tag v0.17.1 --dmg "$DMG" --dry-run >/dev/null 2>&1; then
+        fail "expected proxy URL to remain rejected even with loopback flag: $bad_proxy"
+    fi
+    if GITHUB_ACTIONS="" MODA_R2_UPLOAD_TOKEN="tok_proxy" MODA_R2_UPLOAD_PROXY_URL="$bad_proxy" MODA_R2_TEST_ALLOW_LOOPBACK_API="1" \
+        bash "$UPLOAD_SCRIPT" --slug modabar --tag v0.17.1 --dmg "$DMG" --dry-run >/dev/null 2>&1; then
+        fail "expected proxy URL to be rejected locally even with loopback flag: $bad_proxy"
+    fi
+done
+if GITHUB_ACTIONS=true MODA_R2_UPLOAD_TOKEN="tok_proxy" MODA_R2_UPLOAD_PROXY_URL="http://127.0.0.1:18080/internal/r2" MODA_R2_TEST_ALLOW_LOOPBACK_API="" \
+    bash "$UPLOAD_SCRIPT" --slug modabar --tag v0.17.1 --dmg "$DMG" --dry-run >/dev/null 2>&1; then
+    fail "expected loopback proxy URL without test flag to be rejected under GITHUB_ACTIONS=true"
+fi
+if GITHUB_ACTIONS="" MODA_R2_UPLOAD_TOKEN="tok_proxy" MODA_R2_UPLOAD_PROXY_URL="http://127.0.0.1:18080/internal/r2" MODA_R2_TEST_ALLOW_LOOPBACK_API="" \
+    bash "$UPLOAD_SCRIPT" --slug modabar --tag v0.17.1 --dmg "$DMG" --dry-run >/dev/null 2>&1; then
+    fail "expected loopback proxy URL without test flag to be rejected outside GITHUB_ACTIONS"
+fi
+if MODA_R2_UPLOAD_TOKEN=$'tok\r\nInjected: 1' \
+    bash "$UPLOAD_SCRIPT" --slug modabar --tag v0.17.1 --dmg "$DMG" --dry-run >/dev/null 2>&1; then
+    fail "expected newline in MODA_R2_UPLOAD_TOKEN to fail"
+fi
+PROXY_DRY_OUT=$(GITHUB_ACTIONS=true MODA_R2_UPLOAD_TOKEN="tok_proxy" MODA_R2_UPLOAD_PROXY_URL="https://notify.modainnovation.com/internal/r2/" MODA_R2_TEST_ALLOW_LOOPBACK_API="" \
+    bash "$UPLOAD_SCRIPT" --slug modabar --tag v0.17.1 --dmg "$DMG" --dry-run)
+PROXY_DRY_ORDER=$(printf '%s\n' "$PROXY_DRY_OUT" | sed -n 's|^\[dry-run\] #[0-9]* PUT https://notify\.modainnovation\.com/internal/r2/\([^ ]*\).*|\1|p' | paste -sd ',' -)
+assert_eq "$PROXY_DRY_ORDER" \
+    "modabar/v0.17.1/modaBar-0.17.1-arm64.dmg,modabar/v0.17.1/modaBar-0.17.1-arm64.dmg.sha256,modabar/appcast.xml,modabar/latest.json" \
+    "proxy dry-run upload order"
+GITHUB_ACTIONS=true MODA_R2_UPLOAD_TOKEN="tok_proxy" MODA_R2_UPLOAD_PROXY_URL="http://127.0.0.1:18080/internal/r2" MODA_R2_TEST_ALLOW_LOOPBACK_API="1" \
+    bash "$UPLOAD_SCRIPT" --slug modabar --tag v0.17.1 --dmg "$DMG" --dry-run >/dev/null
+GITHUB_ACTIONS="" MODA_R2_UPLOAD_TOKEN="tok_proxy" MODA_R2_UPLOAD_PROXY_URL="http://127.0.0.1:18080/internal/r2" MODA_R2_TEST_ALLOW_LOOPBACK_API="1" \
+    bash "$UPLOAD_SCRIPT" --slug modabar --tag v0.17.1 --dmg "$DMG" --dry-run >/dev/null
+pass "input validations, CLOUDFLARE_API_BASE_URL lock, and R2 upload proxy URL exact lock pass"
 
 # --- Test 5: real HTTP upload against mock R2 REST API ---
 SPECIAL_DIR="$TMP_DIR/special"
@@ -297,7 +352,7 @@ MOCK_MODE_FILE="$TMP_DIR/mock.mode"
 printf 'normal' > "$MOCK_MODE_FILE"
 
 python3 - "$LOG_FILE" "$PORT_FILE" "$MOCK_MODE_FILE" <<'PY' &
-import hashlib, json, sys
+import hashlib, json, sys, urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 log_path, port_path, mode_path = sys.argv[1:4]
@@ -328,6 +383,87 @@ class Handler(BaseHTTPRequestHandler):
         self._record("PUT", length, digest, body)
         with open(mode_path, "r", encoding="utf-8") as fh:
             mode = fh.read().strip()
+
+        if self.path.startswith("/internal/r2/"):
+            subkey = urllib.parse.unquote(self.path[len("/internal/r2/"):])
+            if mode in ("proxy_fail_401", "proxy_fail_403_huge", "proxy_fail_411", "proxy_fail_413"):
+                code_map = {
+                    "proxy_fail_401": (401, b"ERR_401_UNAUTHORIZED"),
+                    "proxy_fail_403_huge": (403, ("ERR_403_HEAD_" + ("Y" * 1200) + "_403_TAIL_DO_NOT_LEAK").encode()),
+                    "proxy_fail_411": (411, b"ERR_411_LENGTH_REQUIRED"),
+                    "proxy_fail_413": (413, b"ERR_413_PAYLOAD_TOO_LARGE"),
+                }
+                status_code, payload = code_map[mode]
+                self.send_response(status_code)
+                self.send_header("Content-Type", "text/plain")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+                return
+            if mode == "proxy_fail_500_huge":
+                payload = ("ERR_500_HEAD_" + ("Z" * 1200) + "_500_TAIL_DO_NOT_LEAK").encode()
+                self.send_response(500)
+                self.send_header("Content-Type", "text/plain")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+                return
+            if mode == "proxy_fail_appcast" and self.path.endswith("/appcast.xml"):
+                payload = b"ERR_APPCAST_REJECTED"
+                self.send_response(403)
+                self.send_header("Content-Type", "text/plain")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+                return
+            if mode == "proxy_non_json":
+                payload = b"<html>ok</html>"
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+                return
+            if mode == "proxy_ok_string":
+                payload = json.dumps({"ok": "true", "key": subkey, "size": length, "etag": digest[:16]}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+                return
+            if mode == "proxy_ok_false":
+                payload = json.dumps({"ok": False, "error": "prefix forbidden"}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+                return
+            if mode == "proxy_bad_size":
+                payload = json.dumps({"ok": True, "key": subkey, "size": length + 1, "etag": digest[:16]}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+                return
+            if mode == "proxy_bad_key":
+                payload = json.dumps({"ok": True, "key": "otherapp/latest.json", "size": length, "etag": digest[:16]}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+                return
+            payload = json.dumps({"ok": True, "key": subkey, "size": length, "etag": digest[:16]}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+            return
+
         if mode == "fail_dmg" and self.path.endswith(".dmg"):
             payload = json.dumps({"success": False, "errors": [{"code": 500, "message": "boom"}]}).encode()
             self.send_response(500)
@@ -371,6 +507,10 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_HEAD(self):
         self._record("HEAD")
+        if self.path.startswith("/internal/r2/"):
+            self.send_response(405)
+            self.end_headers()
+            return
         if self.path not in stored_sizes:
             self.send_response(404)
             self.end_headers()
@@ -514,6 +654,246 @@ if grep -q '_TAIL_MARKER_DO_NOT_LEAK' "$ERR_CAPTURE"; then
     fail "stderr leaked content past 500-byte truncation limit"
 fi
 pass "R2 API error response body is truncated to 500 bytes on stderr"
+
+# 5f: R2 upload proxy mode — full upload order (DMG -> sha256 -> appcast -> latest.json LAST),
+# Bearer token kept out of curl argv (0600 header file), proxy takes precedence over legacy CF tokens
+MOCK_PROXY="http://127.0.0.1:${MOCK_PORT}/internal/r2"
+PROXY_WRAP_DIR="$TMP_DIR/proxy-curl-wrap"
+mkdir -p "$PROXY_WRAP_DIR"
+CURL_ARGV_LOG="$TMP_DIR/curl-argv.log"
+CURL_HEADER_LOG="$TMP_DIR/curl-header.log"
+REAL_CURL=$(command -v curl)
+
+cat > "$PROXY_WRAP_DIR/curl" <<'SHIM'
+#!/bin/bash
+printf '%s\n' "$*" >> "$CURL_ARGV_LOG"
+prev=""
+for arg in "$@"; do
+    if [[ "$prev" == "-H" && "$arg" == @* ]]; then
+        hfile="${arg#@}"
+        mode=$(stat -f %Lp "$hfile" 2>/dev/null || stat -c %a "$hfile")
+        printf 'mode=%s content=%s\n' "$mode" "$(cat "$hfile")" >> "$CURL_HEADER_LOG"
+    fi
+    prev="$arg"
+done
+exec "$REAL_CURL" "$@"
+SHIM
+chmod +x "$PROXY_WRAP_DIR/curl"
+
+: > "$LOG_FILE"
+: > "$CURL_ARGV_LOG"
+: > "$CURL_HEADER_LOG"
+printf 'normal' > "$MOCK_MODE_FILE"
+PATH="$PROXY_WRAP_DIR:$PATH" \
+REAL_CURL="$REAL_CURL" \
+CURL_ARGV_LOG="$CURL_ARGV_LOG" \
+CURL_HEADER_LOG="$CURL_HEADER_LOG" \
+GITHUB_ACTIONS=true \
+MODA_R2_TEST_ALLOW_LOOPBACK_API="1" \
+MODA_R2_UPLOAD_PROXY_URL="$MOCK_PROXY" \
+MODA_R2_UPLOAD_TOKEN="proxy_secret_tok_999" \
+bash "$UPLOAD_SCRIPT" \
+    --public-base-url "https://dl.modainnovation.com/" \
+    --slug "ModaBar" \
+    --tag "v0.17.1" \
+    --dmg "$SPECIAL_DMG" \
+    --appcast "$SPECIAL_APPCAST" \
+    --published-at "$PUBLISHED_AT" >/dev/null
+
+if grep -q 'proxy_secret_tok_999' "$CURL_ARGV_LOG"; then
+    fail "MODA_R2_UPLOAD_TOKEN leaked into curl command-line arguments!"
+fi
+assert_eq "$(wc -l < "$CURL_HEADER_LOG" | tr -d ' ')" "4" "expected 4 header-file curl invocations in proxy mode"
+while IFS= read -r hline; do
+    assert_eq "$hline" "mode=600 content=Authorization: Bearer proxy_secret_tok_999" "proxy auth header file mode and content"
+done < "$CURL_HEADER_LOG"
+
+python3 - "$LOG_FILE" "$SPECIAL_DMG_SHA" <<'PY'
+import json, sys
+
+with open(sys.argv[1], encoding="utf-8") as fh:
+    reqs = [json.loads(line) for line in fh if line.strip()]
+dmg_sha = sys.argv[2]
+
+assert len(reqs) == 4, f"expected 4 PUT requests (no HEAD) in proxy mode, got {len(reqs)}: {reqs}"
+expected = [
+    ("/internal/r2/modabar/v0.17.1/modaBar%200.17.1%2Btest.dmg", "application/x-apple-diskimage", "public, max-age=31536000, immutable"),
+    ("/internal/r2/modabar/v0.17.1/modaBar%200.17.1%2Btest.dmg.sha256", "text/plain; charset=utf-8", "public, max-age=31536000, immutable"),
+    ("/internal/r2/modabar/appcast.xml", "application/xml; charset=utf-8", "public, max-age=60, stale-while-revalidate=300"),
+    ("/internal/r2/modabar/latest.json", "application/json; charset=utf-8", "public, max-age=60, stale-while-revalidate=300"),
+]
+for req, (path, ct, cc) in zip(reqs, expected):
+    assert req["method"] == "PUT", req
+    assert req["path"] == path, (req["path"], path)
+    assert "%2F" not in req["path"] and "%2f" not in req["path"], req["path"]
+    assert req["authorization"] == "Bearer proxy_secret_tok_999", req["authorization"]
+    assert req["content_type"] == ct, (req["content_type"], ct)
+    assert req["cache_control"] == cc, (req["cache_control"], cc)
+assert reqs[-1]["path"].endswith("/latest.json"), "latest.json must be uploaded last"
+assert reqs[0]["body_sha256"] == dmg_sha
+assert 'url="https://dl.modainnovation.com/modabar/v0.17.1/modaBar%200.17.1%2Btest.dmg"' in reqs[2]["body"], reqs[2]["body"]
+latest = json.loads(reqs[3]["body"])
+assert latest["app"] == "modabar" and latest["tag"] == "v0.17.1" and latest["sha256"] == dmg_sha and latest["size"] == 19, latest
+PY
+
+# Priority: MODA_R2_UPLOAD_TOKEN takes precedence over CLOUDFLARE_R2_API_TOKEN + CLOUDFLARE_ACCOUNT_ID
+: > "$LOG_FILE"
+GITHUB_ACTIONS=true \
+MODA_R2_TEST_ALLOW_LOOPBACK_API="1" \
+MODA_R2_UPLOAD_PROXY_URL="$MOCK_PROXY" \
+MODA_R2_UPLOAD_TOKEN="proxy_priority_tok" \
+CLOUDFLARE_ACCOUNT_ID="$ACCOUNT_ID" \
+CLOUDFLARE_R2_API_TOKEN="legacy_bucket_tok" \
+bash "$UPLOAD_SCRIPT" \
+    --api-base-url "$MOCK_API" \
+    --slug "modabar" \
+    --tag "v0.17.1" \
+    --dmg "$DMG" >/dev/null
+python3 - "$LOG_FILE" <<'PY'
+import json, sys
+with open(sys.argv[1], encoding="utf-8") as fh:
+    reqs = [json.loads(line) for line in fh if line.strip()]
+assert len(reqs) == 4, reqs
+assert all(r["path"].startswith("/internal/r2/") for r in reqs), reqs
+assert all(r["authorization"] == "Bearer proxy_priority_tok" for r in reqs), reqs
+assert reqs[-1]["path"] == "/internal/r2/modabar/latest.json", reqs[-1]
+PY
+
+# HTTPS proxy runtime check (synthetic intercept, no external network): enforces --proto '=https' --proto-redir '=https'
+HTTPS_SHIM_DIR="$TMP_DIR/https-proxy-shim"
+mkdir -p "$HTTPS_SHIM_DIR"
+HTTPS_ARGV_LOG="$TMP_DIR/https-curl-argv.log"
+: > "$HTTPS_ARGV_LOG"
+cat > "$HTTPS_SHIM_DIR/curl" <<'SHIM'
+#!/bin/bash
+printf '%s\n' "$*" >> "$HTTPS_ARGV_LOG"
+out=""
+upload_file=""
+url=""
+prev=""
+for arg in "$@"; do
+    case "$prev" in
+        -o) out="$arg" ;;
+        --upload-file) upload_file="$arg" ;;
+        -H)
+            if [[ "$arg" == @* ]]; then
+                hfile="${arg#@}"
+                mode=$(stat -f %Lp "$hfile" 2>/dev/null || stat -c %a "$hfile")
+                [[ "$mode" == "600" ]] || exit 91
+                grep -qx 'Authorization: Bearer https_proxy_secret' "$hfile" || exit 92
+            fi
+            ;;
+    esac
+    prev="$arg"
+    url="$arg"
+done
+size=$(stat -f %z "$upload_file" 2>/dev/null || stat -c %s "$upload_file")
+subkey="${url#https://notify.modainnovation.com/internal/r2/}"
+printf '{"ok":true,"key":"%s","size":%s,"etag":"https-etag"}\n' "$subkey" "$size" > "$out"
+printf '200'
+SHIM
+chmod +x "$HTTPS_SHIM_DIR/curl"
+
+PATH="$HTTPS_SHIM_DIR:$PATH" \
+HTTPS_ARGV_LOG="$HTTPS_ARGV_LOG" \
+GITHUB_ACTIONS=true \
+MODA_R2_TEST_ALLOW_LOOPBACK_API="" \
+MODA_R2_UPLOAD_TOKEN="https_proxy_secret" \
+bash "$UPLOAD_SCRIPT" \
+    --slug "modabar" \
+    --tag "v0.17.1" \
+    --dmg "$DMG" >/dev/null
+if grep -q 'https_proxy_secret' "$HTTPS_ARGV_LOG"; then
+    fail "HTTPS proxy Bearer token leaked into curl command-line arguments!"
+fi
+assert_eq "$(wc -l < "$HTTPS_ARGV_LOG" | tr -d ' ')" "4" "expected 4 HTTPS proxy curl invocations"
+while IFS= read -r cline; do
+    grep -Fq -- "--proto =https" <<< "$cline" || fail "missing --proto '=https' in HTTPS proxy curl call: $cline"
+    grep -Fq -- "--proto-redir =https" <<< "$cline" || fail "missing --proto-redir '=https' in HTTPS proxy curl call: $cline"
+done < "$HTTPS_ARGV_LOG"
+pass "R2 proxy upload verifies order (latest.json last), priority, 0600 header file, no argv token leak, and HTTPS-only curl flags"
+
+# 5g: Proxy 4xx (no retry) / 5xx 500-byte error truncation, non-JSON/boolean ok checks, and appcast abort atomicity
+for proxy_4xx_case in proxy_fail_401 proxy_fail_403_huge proxy_fail_411 proxy_fail_413; do
+    : > "$LOG_FILE"
+    printf '%s' "$proxy_4xx_case" > "$MOCK_MODE_FILE"
+    PROXY_ERR_CAPTURE="$TMP_DIR/${proxy_4xx_case}.stderr"
+    if GITHUB_ACTIONS=true MODA_R2_TEST_ALLOW_LOOPBACK_API="1" \
+        MODA_R2_UPLOAD_PROXY_URL="$MOCK_PROXY" MODA_R2_UPLOAD_TOKEN="tok_proxy" \
+        bash "$UPLOAD_SCRIPT" --slug "modabar" --tag "v0.17.1" --dmg "$DMG" >/dev/null 2>"$PROXY_ERR_CAPTURE"; then
+        fail "expected $proxy_4xx_case to fail"
+    fi
+    if [[ "$proxy_4xx_case" == "proxy_fail_403_huge" ]]; then
+        grep -q 'ERR_403_HEAD_' "$PROXY_ERR_CAPTURE" || fail "403 stderr missing head marker"
+        grep -q '响应体已截断' "$PROXY_ERR_CAPTURE" || fail "403 stderr missing truncation marker"
+        if grep -q '_403_TAIL_DO_NOT_LEAK' "$PROXY_ERR_CAPTURE"; then
+            fail "403 stderr leaked content past 500-byte limit"
+        fi
+    fi
+    python3 - "$LOG_FILE" "$proxy_4xx_case" <<'PY'
+import json, sys
+with open(sys.argv[1], encoding="utf-8") as fh:
+    reqs = [json.loads(line) for line in fh if line.strip()]
+assert len(reqs) == 1 and reqs[0]["path"].endswith(".dmg"), f"{sys.argv[2]} must not retry and must abort on DMG: {reqs}"
+PY
+done
+
+: > "$LOG_FILE"
+printf 'proxy_fail_500_huge' > "$MOCK_MODE_FILE"
+PROXY_ERR_CAPTURE="$TMP_DIR/proxy_fail_500_huge.stderr"
+if GITHUB_ACTIONS=true MODA_R2_TEST_ALLOW_LOOPBACK_API="1" \
+    MODA_R2_UPLOAD_PROXY_URL="$MOCK_PROXY" MODA_R2_UPLOAD_TOKEN="tok_proxy" \
+    bash "$UPLOAD_SCRIPT" --slug "modabar" --tag "v0.17.1" --dmg "$DMG" >/dev/null 2>"$PROXY_ERR_CAPTURE"; then
+    fail "expected proxy_fail_500_huge to fail"
+fi
+grep -q 'ERR_500_HEAD_' "$PROXY_ERR_CAPTURE" || fail "500 stderr missing head marker"
+grep -q '响应体已截断' "$PROXY_ERR_CAPTURE" || fail "500 stderr missing truncation marker"
+if grep -q '_500_TAIL_DO_NOT_LEAK' "$PROXY_ERR_CAPTURE"; then
+    fail "500 stderr leaked content past 500-byte limit"
+fi
+python3 - "$LOG_FILE" <<'PY'
+import json, sys
+with open(sys.argv[1], encoding="utf-8") as fh:
+    reqs = [json.loads(line) for line in fh if line.strip()]
+assert reqs and all(r["path"].endswith(".dmg") for r in reqs), f"500 must abort before pointers: {reqs}"
+PY
+
+for proxy_bad_resp in proxy_non_json proxy_ok_string proxy_ok_false proxy_bad_size proxy_bad_key; do
+    : > "$LOG_FILE"
+    printf '%s' "$proxy_bad_resp" > "$MOCK_MODE_FILE"
+    if GITHUB_ACTIONS=true MODA_R2_TEST_ALLOW_LOOPBACK_API="1" \
+        MODA_R2_UPLOAD_PROXY_URL="$MOCK_PROXY" MODA_R2_UPLOAD_TOKEN="tok_proxy" \
+        bash "$UPLOAD_SCRIPT" --slug "modabar" --tag "v0.17.1" --dmg "$DMG" >/dev/null 2>&1; then
+        fail "expected $proxy_bad_resp to fail"
+    fi
+    python3 - "$LOG_FILE" "$proxy_bad_resp" <<'PY'
+import json, sys
+with open(sys.argv[1], encoding="utf-8") as fh:
+    reqs = [json.loads(line) for line in fh if line.strip()]
+assert len(reqs) == 1 and reqs[0]["path"].endswith(".dmg"), f"{sys.argv[2]} must abort on DMG: {reqs}"
+PY
+done
+
+# appcast.xml failure must abort cleanly without uploading latest.json
+: > "$LOG_FILE"
+printf 'proxy_fail_appcast' > "$MOCK_MODE_FILE"
+if GITHUB_ACTIONS=true MODA_R2_TEST_ALLOW_LOOPBACK_API="1" \
+    MODA_R2_UPLOAD_PROXY_URL="$MOCK_PROXY" MODA_R2_UPLOAD_TOKEN="tok_proxy" \
+    bash "$UPLOAD_SCRIPT" --slug "modabar" --tag "v0.17.1" --dmg "$DMG" >/dev/null 2>&1; then
+    fail "expected proxy_fail_appcast to fail"
+fi
+python3 - "$LOG_FILE" <<'PY'
+import json, sys
+with open(sys.argv[1], encoding="utf-8") as fh:
+    reqs = [json.loads(line) for line in fh if line.strip()]
+paths = [r["path"] for r in reqs]
+assert paths == [
+    "/internal/r2/modabar/v0.17.1/modaBar-0.17.1-arm64.dmg",
+    "/internal/r2/modabar/v0.17.1/modaBar-0.17.1-arm64.dmg.sha256",
+    "/internal/r2/modabar/appcast.xml",
+], f"appcast failure must abort before latest.json: {paths}"
+PY
+pass "R2 proxy 4xx (no retry), 5xx 500-byte truncation, non-JSON/boolean ok checks, and appcast abort atomicity pass"
 
 # --- Test 6: no appcast.xml cleanly skips appcast ---
 NO_APPCAST_DIR="$TMP_DIR/no-appcast"

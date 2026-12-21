@@ -3,7 +3,11 @@ set -euo pipefail
 umask 077
 
 # 将 macOS Release 产物按统一 R2 对象契约同步上传至 Cloudflare R2。
-# 上传顺序严格保证原子性：
+# 支持两种认证上传模式（代理模式优先）：
+#   - 上传代理模式（推荐）：设置 MODA_R2_UPLOAD_TOKEN，按应用前缀隔离经上传代理写入
+#   - Cloudflare R2 REST API 直传模式（向后兼容）：未设置 MODA_R2_UPLOAD_TOKEN 且提供
+#     CLOUDFLARE_ACCOUNT_ID + CLOUDFLARE_R2_API_TOKEN（或 CLOUDFLARE_API_TOKEN）
+# 上传顺序严格保证原子性（latest.json 始终最后上传）：
 #   1. <slug>/<tag>/<dmg_filename>
 #   2. <slug>/<tag>/<dmg_filename>.sha256
 #   3. <slug>/appcast.xml（若存在）
@@ -12,7 +16,8 @@ umask 077
 DEFAULT_R2_BUCKET="moda-releases"
 DEFAULT_R2_PUBLIC_BASE_URL="https://dl.modainnovation.com"
 DEFAULT_CLOUDFLARE_API_BASE_URL="https://api.cloudflare.com/client/v4"
-MAX_R2_REST_BYTES=314572800 # Cloudflare R2 REST API 单文件上限 300 MiB
+DEFAULT_UPLOAD_PROXY_URL="https://notify.modainnovation.com/internal/r2"
+MAX_R2_REST_BYTES=314572800 # 单文件上限 300 MiB
 MAX_ERROR_BODY_BYTES=500
 
 IMMUTABLE_CACHE_CONTROL="public, max-age=31536000, immutable"
@@ -22,8 +27,12 @@ usage() {
     cat <<'EOF'
 用法: upload-r2-release.sh --tag <tag> --dmg <path> [选项]
 
+认证模式（代理模式优先）:
+  代理模式（推荐）:  MODA_R2_UPLOAD_TOKEN（代理基址锁定为 https://notify.modainnovation.com/internal/r2）
+  直传模式（兼容）:  CLOUDFLARE_ACCOUNT_ID + CLOUDFLARE_R2_API_TOKEN（或 CLOUDFLARE_API_TOKEN）
+
 选项:
-  --bucket <name>           R2 桶名（默认: $R2_BUCKET 或 moda-releases）
+  --bucket <name>           R2 桶名（直传模式，默认: $R2_BUCKET 或 moda-releases）
   --public-base-url <url>   公网下载基址（默认: $R2_PUBLIC_BASE_URL 或 https://dl.modainnovation.com）
   --slug <slug>             应用 slug（默认: $R2_APP_SLUG、仓库名小写或 $MODA_APP_SLUG）
   --tag <tag>               发布标签，如 v0.17.1（默认: $RELEASE_TAG 或 $GITHUB_REF_NAME）
@@ -32,7 +41,8 @@ usage() {
   --appcast <path>          可选：appcast.xml 路径（未指定时自动检测同目录 appcast.xml）
   --published-at <iso8601>  可选：发布时间 UTC ISO-8601（默认当前 UTC 时间）
   --staging-dir <dir>       可选：保留生成/改写后的元数据文件目录
-  --api-base-url <url>      可选：Cloudflare API 基址（默认: https://api.cloudflare.com/client/v4）
+  --proxy-url <url>         可选：R2 上传代理基址（默认: $MODA_R2_UPLOAD_PROXY_URL 或 https://notify.modainnovation.com/internal/r2）
+  --api-base-url <url>      可选：Cloudflare API 基址（直传模式，默认: https://api.cloudflare.com/client/v4）
   --dry-run                 仅校验输入、生成元数据并打印上传计划，不实际上传
   -h, --help                显示帮助
 EOF
@@ -80,9 +90,18 @@ encode_object_key() {
     jq -rn --arg key "$1" '$key | split("/") | map(@uri) | join("/")'
 }
 
+is_loopback_test_enabled() {
+    [[ "${MODA_R2_TEST_ALLOW_LOOPBACK_API:-}" == "1" || "${MODA_R2_TEST_ALLOW_LOOPBACK_API:-}" == "true" ]]
+}
+
+is_proxy_loopback_url() {
+    [[ "$1" =~ ^http://127\.0\.0\.1:[0-9]+(/[^[:space:]#?]*)?$ && "${1#http://}" != *"//"* && "$1" != */ ]]
+}
+
 bucket="${R2_BUCKET:-$DEFAULT_R2_BUCKET}"
 public_base_url="${R2_PUBLIC_BASE_URL:-$DEFAULT_R2_PUBLIC_BASE_URL}"
 api_base_url="${CLOUDFLARE_API_BASE_URL:-$DEFAULT_CLOUDFLARE_API_BASE_URL}"
+proxy_url="${MODA_R2_UPLOAD_PROXY_URL:-$DEFAULT_UPLOAD_PROXY_URL}"
 slug="${R2_APP_SLUG:-}"
 tag="${RELEASE_TAG:-${GITHUB_REF_NAME:-}}"
 dmg_path="${R2_DMG_PATH:-}"
@@ -104,6 +123,7 @@ while [[ $# -gt 0 ]]; do
         --appcast) appcast_path=${2:?缺少 --appcast 参数}; appcast_explicit=true; shift 2 ;;
         --published-at) published_at=${2:?缺少 --published-at 参数}; shift 2 ;;
         --staging-dir) staging_dir=${2:?缺少 --staging-dir 参数}; shift 2 ;;
+        --proxy-url) proxy_url=${2:?缺少 --proxy-url 参数}; shift 2 ;;
         --api-base-url) api_base_url=${2:?缺少 --api-base-url 参数}; shift 2 ;;
         --dry-run) dry_run=true; shift ;;
         -h|--help) usage; exit 0 ;;
@@ -113,9 +133,19 @@ done
 
 public_base_url="${public_base_url%/}"
 api_base_url="${api_base_url%/}"
+proxy_url="${proxy_url%/}"
 
 [[ "$public_base_url" =~ ^https://[^[:space:]]+$ ]] || die "无效的公网基址（必须以 https:// 开头）：$public_base_url"
 [[ "$bucket" =~ ^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$ ]] || die "无效的 R2 桶名：$bucket"
+
+# 严格锁定 R2 上传代理基址：始终拒绝任意外部域名，回环仅在显式设置 MODA_R2_TEST_ALLOW_LOOPBACK_API=1/true 时允许 http://127.0.0.1:<port>/...
+if [[ "$proxy_url" != "$DEFAULT_UPLOAD_PROXY_URL" ]]; then
+    if is_proxy_loopback_url "$proxy_url" && is_loopback_test_enabled; then
+        :
+    else
+        die "无效的 R2 上传代理基址（仅允许精确值 ${DEFAULT_UPLOAD_PROXY_URL}；本地测试回环 http://127.0.0.1:<port>/... 必须显式设置 MODA_R2_TEST_ALLOW_LOOPBACK_API=1）：$proxy_url"
+    fi
+fi
 
 if [[ ! "$api_base_url" =~ ^https://[^[:space:]]+$ ]]; then
     if [[ ! "$api_base_url" =~ ^http://(127\.0\.0\.1|localhost)(:[0-9]+)?(/[^[:space:]]*)?$ ]]; then
@@ -124,7 +154,7 @@ if [[ ! "$api_base_url" =~ ^https://[^[:space:]]+$ ]]; then
 fi
 
 if [[ "${GITHUB_ACTIONS:-}" == "true" && "$api_base_url" != "$DEFAULT_CLOUDFLARE_API_BASE_URL" ]]; then
-    if [[ "${MODA_R2_TEST_ALLOW_LOOPBACK_API:-}" == "true" && "$api_base_url" =~ ^http://(127\.0\.0\.1|localhost)(:[0-9]+)?(/[^[:space:]]*)?$ ]]; then
+    if is_loopback_test_enabled && [[ "$api_base_url" =~ ^http://(127\.0\.0\.1|localhost)(:[0-9]+)?(/[^[:space:]]*)?$ ]]; then
         :
     else
         die "在 GitHub Actions 环境中禁止使用非官方 Cloudflare API 基址（必须为 ${DEFAULT_CLOUDFLARE_API_BASE_URL}）：$api_base_url"
@@ -164,13 +194,22 @@ fi
 
 command -v jq >/dev/null 2>&1 || die "缺少 jq。"
 
+upload_proxy_token="${MODA_R2_UPLOAD_TOKEN:-}"
+upload_mode="direct"
+if [[ -n "$upload_proxy_token" ]]; then
+    upload_mode="proxy"
+    [[ "$upload_proxy_token" != *$'\r'* && "$upload_proxy_token" != *$'\n'* ]] || die "MODA_R2_UPLOAD_TOKEN 包含非法换行符。"
+fi
+
 if [[ "$dry_run" == false ]]; then
-    account_id="${CLOUDFLARE_ACCOUNT_ID:-}"
-    api_token="${CLOUDFLARE_R2_API_TOKEN:-${CLOUDFLARE_API_TOKEN:-}}"
-    [[ -n "$account_id" ]] || die "缺少环境变量 CLOUDFLARE_ACCOUNT_ID。"
-    [[ "$account_id" =~ ^[0-9a-fA-F]{32}$ ]] || die "CLOUDFLARE_ACCOUNT_ID 格式无效（应为 32 位十六进制）。"
-    [[ -n "$api_token" ]] || die "缺少环境变量 CLOUDFLARE_R2_API_TOKEN（或兼容变量 CLOUDFLARE_API_TOKEN）。"
-    [[ "$api_token" != *$'\r'* && "$api_token" != *$'\n'* ]] || die "CLOUDFLARE_R2_API_TOKEN 包含非法换行符。"
+    if [[ "$upload_mode" == "direct" ]]; then
+        account_id="${CLOUDFLARE_ACCOUNT_ID:-}"
+        api_token="${CLOUDFLARE_R2_API_TOKEN:-${CLOUDFLARE_API_TOKEN:-}}"
+        [[ -n "$account_id" ]] || die "缺少环境变量 MODA_R2_UPLOAD_TOKEN（推荐）或 CLOUDFLARE_ACCOUNT_ID。"
+        [[ "$account_id" =~ ^[0-9a-fA-F]{32}$ ]] || die "CLOUDFLARE_ACCOUNT_ID 格式无效（应为 32 位十六进制）。"
+        [[ -n "$api_token" ]] || die "缺少环境变量 MODA_R2_UPLOAD_TOKEN（推荐）或 CLOUDFLARE_R2_API_TOKEN（兼容变量 CLOUDFLARE_API_TOKEN）。"
+        [[ "$api_token" != *$'\r'* && "$api_token" != *$'\n'* ]] || die "CLOUDFLARE_R2_API_TOKEN 包含非法换行符。"
+    fi
     command -v curl >/dev/null 2>&1 || die "缺少 curl。"
 fi
 
@@ -378,11 +417,16 @@ fi
 
 print_plan() {
     local order=$1 key=$2 file=$3 content_type=$4 cache_control=$5
-    local size encoded_key
+    local size encoded_key target_url
     size=$(file_size_bytes "$file")
     encoded_key="$(encode_object_key "$key")"
-    printf '[dry-run] #%d PUT %s/accounts/<account_id>/r2/buckets/%s/objects/%s | size=%s | Content-Type: %s | Cache-Control: %s | source=%s\n' \
-        "$order" "$api_base_url" "$bucket" "$encoded_key" "$size" "$content_type" "$cache_control" "$file"
+    if [[ "$upload_mode" == "proxy" ]]; then
+        target_url="${proxy_url}/${encoded_key}"
+    else
+        target_url="${api_base_url}/accounts/<account_id>/r2/buckets/${bucket}/objects/${encoded_key}"
+    fi
+    printf '[dry-run] #%d PUT %s | size=%s | Content-Type: %s | Cache-Control: %s | source=%s\n' \
+        "$order" "$target_url" "$size" "$content_type" "$cache_control" "$file"
 }
 
 if [[ "$dry_run" == true ]]; then
@@ -399,24 +443,34 @@ if [[ "$dry_run" == true ]]; then
 fi
 
 auth_header_file="$tmp_dir/auth.header"
-printf 'Authorization: Bearer %s\n' "$api_token" > "$auth_header_file"
+if [[ "$upload_mode" == "proxy" ]]; then
+    printf 'Authorization: Bearer %s\n' "$upload_proxy_token" > "$auth_header_file"
+    target_base_url="$proxy_url"
+else
+    printf 'Authorization: Bearer %s\n' "$api_token" > "$auth_header_file"
+    target_base_url="$api_base_url"
+fi
 chmod 600 "$auth_header_file"
 
 curl_proto_args=()
-if [[ "$api_base_url" == https://* ]]; then
+if [[ "$target_base_url" == https://* ]]; then
     curl_proto_args=(--proto '=https' --proto-redir '=https')
 fi
 
 r2_put_object() {
     local key=$1 file=$2 content_type=$3 cache_control=$4
     local encoded_key url expected_size resp_headers resp_body http_code
-    local api_success="" result_size="" etag="" size_verified=false
+    local api_success="" proxy_ok="" result_key="" result_size="" etag="" size_verified=false
     local head_headers head_code head_length
 
     encoded_key="$(encode_object_key "$key")"
-    url="${api_base_url}/accounts/${account_id}/r2/buckets/${bucket}/objects/${encoded_key}"
+    if [[ "$upload_mode" == "proxy" ]]; then
+        url="${proxy_url}/${encoded_key}"
+    else
+        url="${api_base_url}/accounts/${account_id}/r2/buckets/${bucket}/objects/${encoded_key}"
+    fi
     expected_size=$(file_size_bytes "$file")
-    (( expected_size <= MAX_R2_REST_BYTES )) || die "文件大小超过 Cloudflare R2 REST API 单文件限制（300 MiB）：key=${key} size=${expected_size}"
+    (( expected_size <= MAX_R2_REST_BYTES )) || die "文件大小超过单文件上传限制（300 MiB）：key=${key} size=${expected_size}"
     resp_headers="$tmp_dir/resp.headers"
     resp_body="$tmp_dir/resp.body"
 
@@ -436,6 +490,34 @@ r2_put_object() {
         echo "上传 R2 失败：key=${key} HTTP=${http_code}" >&2
         print_truncated_error_body "$resp_body"
         exit 1
+    fi
+
+    if [[ "$upload_mode" == "proxy" ]]; then
+        if [[ ! -s "$resp_body" ]] || ! grep -q '^[[:space:]]*{' "$resp_body"; then
+            echo "上传 R2 代理返回非 JSON 响应：key=${key} HTTP=${http_code}" >&2
+            print_truncated_error_body "$resp_body"
+            exit 1
+        fi
+        proxy_ok=$(jq -r 'if type == "object" and .ok == true then "true" else "" end' "$resp_body" 2>/dev/null || true)
+        if [[ "$proxy_ok" != "true" ]]; then
+            echo "上传 R2 代理返回失败：key=${key}" >&2
+            print_truncated_error_body "$resp_body"
+            exit 1
+        fi
+        result_key=$(jq -r '.key // empty' "$resp_body" 2>/dev/null || true)
+        if [[ -n "$result_key" && "$result_key" != "$key" && "$result_key" != "$encoded_key" ]]; then
+            die "上传 R2 代理返回键名不匹配：预期=${key} 返回=${result_key}"
+        fi
+        result_size=$(jq -r '.size // empty' "$resp_body" 2>/dev/null || true)
+        if [[ -n "$result_size" && "$result_size" != "$expected_size" ]]; then
+            die "上传 R2 代理返回大小不匹配：key=${key} 预期=${expected_size} 返回=${result_size}"
+        fi
+        etag=$(jq -r '.etag // empty' "$resp_body" 2>/dev/null || true)
+        if [[ -z "$etag" && -f "$resp_headers" ]]; then
+            etag=$(awk 'tolower($0) ~ /^etag:/ {val=$0; sub(/^[^:]*:[[:space:]]*/, "", val); sub(/\r$/, "", val)} END {if (val != "") print val}' "$resp_headers")
+        fi
+        echo "已上传 R2（代理模式）：${key} (${expected_size} bytes, HTTP ${http_code}${etag:+, ETag=${etag}})"
+        return 0
     fi
 
     if [[ -s "$resp_body" ]] && grep -q '^[[:space:]]*{' "$resp_body"; then
@@ -459,7 +541,7 @@ r2_put_object() {
         etag=$(awk 'tolower($0) ~ /^etag:/ {val=$0; sub(/^[^:]*:[[:space:]]*/, "", val); sub(/\r$/, "", val)} END {if (val != "") print val}' "$resp_headers")
     fi
 
-    # 若 PUT 响应未带 ETag 且未返回 size，补充执行一次 HEAD 校验确保对象已落盘。
+    # 若 PUT 响应未带 ETag 且未返回 size，补充执行一次 HEAD 校验确保对象已落盘（仅直传模式）。
     if [[ -z "$etag" && "$size_verified" == false ]]; then
         head_headers="$tmp_dir/head.headers"
         head_code=$(curl -sS -I ${curl_proto_args[@]+"${curl_proto_args[@]}"} \
@@ -485,7 +567,7 @@ r2_put_object() {
     echo "已上传 R2：${key} (${expected_size} bytes, HTTP ${http_code}${etag:+, ETag=${etag}})"
 }
 
-# 严格原子顺序：先上传不可变版本化产物，再更新可变指针（appcast.xml 与 latest.json）。
+# 严格原子顺序：先上传不可变版本化产物，再上传 appcast.xml，最后上传 latest.json，确保消费端读取 latest.json 时前序产物均已落盘。
 r2_put_object "$dmg_key" "$dmg_path" "application/x-apple-diskimage" "$IMMUTABLE_CACHE_CONTROL"
 r2_put_object "$sha256_key" "$upload_sha256_path" "text/plain; charset=utf-8" "$IMMUTABLE_CACHE_CONTROL"
 
