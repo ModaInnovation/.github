@@ -95,7 +95,7 @@ is_loopback_test_enabled() {
 }
 
 is_proxy_loopback_url() {
-    [[ "$1" =~ ^http://127\.0\.0\.1:[0-9]+(/[^[:space:]#?]*)?$ ]]
+    [[ "$1" =~ ^http://127\.0\.0\.1:[0-9]+(/[^[:space:]#?]*)?$ && "${1#http://}" != *"//"* && "$1" != */ ]]
 }
 
 bucket="${R2_BUCKET:-$DEFAULT_R2_BUCKET}"
@@ -138,14 +138,12 @@ proxy_url="${proxy_url%/}"
 [[ "$public_base_url" =~ ^https://[^[:space:]]+$ ]] || die "无效的公网基址（必须以 https:// 开头）：$public_base_url"
 [[ "$bucket" =~ ^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$ ]] || die "无效的 R2 桶名：$bucket"
 
-# 严格锁定 R2 上传代理基址：始终拒绝任意外部域名，回环仅在非 CI 或显式测试开关下允许 http://127.0.0.1:<port>/...
+# 严格锁定 R2 上传代理基址：始终拒绝任意外部域名，回环仅在显式设置 MODA_R2_TEST_ALLOW_LOOPBACK_API=1/true 时允许 http://127.0.0.1:<port>/...
 if [[ "$proxy_url" != "$DEFAULT_UPLOAD_PROXY_URL" ]]; then
-    if is_proxy_loopback_url "$proxy_url"; then
-        if [[ "${GITHUB_ACTIONS:-}" == "true" ]] && ! is_loopback_test_enabled; then
-            die "在 GitHub Actions 环境中禁止使用非官方 R2 上传代理基址（必须为 ${DEFAULT_UPLOAD_PROXY_URL}）：$proxy_url"
-        fi
+    if is_proxy_loopback_url "$proxy_url" && is_loopback_test_enabled; then
+        :
     else
-        die "无效的 R2 上传代理基址（仅允许精确值 ${DEFAULT_UPLOAD_PROXY_URL}，或本地测试回环 http://127.0.0.1:<port>/...）：$proxy_url"
+        die "无效的 R2 上传代理基址（仅允许精确值 ${DEFAULT_UPLOAD_PROXY_URL}；本地测试回环 http://127.0.0.1:<port>/... 必须显式设置 MODA_R2_TEST_ALLOW_LOOPBACK_API=1）：$proxy_url"
     fi
 fi
 
@@ -500,7 +498,7 @@ r2_put_object() {
             print_truncated_error_body "$resp_body"
             exit 1
         fi
-        proxy_ok=$(jq -r 'if has("ok") then (.ok | tostring) else "" end' "$resp_body" 2>/dev/null || true)
+        proxy_ok=$(jq -r 'if type == "object" and .ok == true then "true" else "" end' "$resp_body" 2>/dev/null || true)
         if [[ "$proxy_ok" != "true" ]]; then
             echo "上传 R2 代理返回失败：key=${key}" >&2
             print_truncated_error_body "$resp_body"
@@ -569,7 +567,7 @@ r2_put_object() {
     echo "已上传 R2：${key} (${expected_size} bytes, HTTP ${http_code}${etag:+, ETag=${etag}})"
 }
 
-# 严格原子顺序：先上传不可变版本化产物，再上传 appcast.xml，最后上传 latest.json（代理端在 latest.json 写入成功后触发索引同步）。
+# 严格原子顺序：先上传不可变版本化产物，再上传 appcast.xml，最后上传 latest.json，确保消费端读取 latest.json 时前序产物均已落盘。
 r2_put_object "$dmg_key" "$dmg_path" "application/x-apple-diskimage" "$IMMUTABLE_CACHE_CONTROL"
 r2_put_object "$sha256_key" "$upload_sha256_path" "text/plain; charset=utf-8" "$IMMUTABLE_CACHE_CONTROL"
 

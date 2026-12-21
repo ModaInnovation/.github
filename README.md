@@ -61,6 +61,8 @@ jobs:
 
   release:
     # 请将 repository_id 替换为目标公开仓库的数字 ID（相比 repository 名称更防改名/转移漂移）。
+    # 推荐（Environment 隔离模式）：将 4 个发布凭据仅存放在受 tag 保护的 macos-release Environment 中
+    # （仓级/组织级不放敏感凭据），仅在 release Job 使用 secrets: inherit；ci 与 verify-downloads 严禁使用。
     if: github.event_name == 'push' && github.ref_type == 'tag' && github.repository_id == '1502809902' && vars.MODAPASTE_LOCAL_SIGNING != 'true'
     permissions:
       contents: write
@@ -70,11 +72,7 @@ jobs:
       build_mode: swiftpm
       signing_cert_sha256: '<64位小写SHA-256证书指纹>'
       infra_ref: <commit-sha>
-    secrets:
-      APP_KEYCHAIN_BASE64: ${{ secrets.MODAPASTE_KEYCHAIN_BASE64 }}
-      APP_KEYCHAIN_PASSWORD: ${{ secrets.MODAPASTE_KEYCHAIN_PASSWORD }}
-      SPARKLE_PRIVATE_KEY: ${{ secrets.SPARKLE_PRIVATE_KEY }}
-      MODA_R2_UPLOAD_TOKEN: ${{ secrets.MODA_R2_UPLOAD_TOKEN }}
+    secrets: inherit
 
   verify-downloads:
     needs: release
@@ -114,15 +112,25 @@ jobs:
 - `Resources/*.lproj` 会在打包时自动复制，且 `test-release.sh` 会对其中所有 `*.strings` 自动执行 `plutil -lint -s` 和逐字节比对。
 - 仓库保留本地薄封装 `./build.sh` 与 `./setup-signing.sh` 时，CI 演练和无特权 `build` Job 会分别以完整模式或 `--unsigned` 模式调用，签名阶段完全收口到本仓库受信任的 `scripts/macos/sign-and-package.sh`。
 
-## 显式 Secrets 声明与 R2 上传代理
+## Secrets 作用域隔离与 R2 上传代理
 
-- `macos-ci.yml` 与 `macos-verify-distribution.yml` **不需要任何 Secrets**。
-- `macos-release.yml` 在 `on.workflow_call.secrets` 中显式声明以下 4 个核心发布 Secret（均为 `required: false`），调用方只需按需显式传入，无需传递多余凭据或桶级 Cloudflare R2 凭据：
+- `macos-ci.yml` 与 `macos-verify-distribution.yml` **不需要任何 Secrets**（严禁在 `ci` 或 `verify-downloads` Job 使用 `secrets: inherit`）。
+- `macos-release.yml` 在 `on.workflow_call.secrets` 中显式声明以下 4 个核心发布 Secret（均为 `required: false`），且 `build` Job 不绑定 `release_environment`、不接触任何 Secrets：
   - `APP_KEYCHAIN_BASE64`：应用正式签名钥匙串（Base64）。
   - `APP_KEYCHAIN_PASSWORD`：应用正式签名钥匙串密码。
   - `SPARKLE_PRIVATE_KEY`：Sparkle Ed25519 私钥。
-  - `MODA_R2_UPLOAD_TOKEN`：按应用前缀隔离的 R2 上传代理令牌，向锁定的上传代理地址 `https://notify.modainnovation.com/internal/r2` 依次上传 DMG、`.sha256`、`appcast.xml` 与 `latest.json`（`latest.json` 始终最后上传）。
-- **向后兼容过渡**：尚未切换为显式 Secrets 的存量调用方仍可通过 `keychain_base64_secret` / `keychain_password_secret` 等可选输入（默认空字符串）或旧直传凭据平滑过渡；当显式提供了 `APP_KEYCHAIN_BASE64` / `APP_KEYCHAIN_PASSWORD` / `MODA_R2_UPLOAD_TOKEN` 时始终优先使用新显式配置。
+  - `MODA_R2_UPLOAD_TOKEN`：按应用前缀隔离的 R2 上传代理令牌，向锁定的上传代理地址 `https://notify.modainnovation.com/internal/r2` 依次上传 DMG、`.sha256`、`appcast.xml` 与 `latest.json`（`latest.json` 始终最后上传），不再需要桶级 Cloudflare R2 凭据。
+- **两种凭据作用域模式（取决于凭据存放位置）**：
+  1. **推荐（Environment 隔离模式）**：GitHub Actions 限制调用可复用工作流的 Job 不能声明 `environment:`，因此在 caller 中写显式 `secrets:` 块只能解析 Repository/Org Secrets，无法解析 `macos-release` Environment Secrets（会静默求值为空串）。将上述 4 个发布凭据**仅存放在受 tag 保护的 `macos-release` Environment 中**（仓级/组织级零敏感凭据），并在 caller 的 `release` Job 使用 `secrets: inherit`，即可在保持 Environment tag 保护的同时仅向 `sign-and-publish` Job 暴露发布凭据。
+  2. **备选（Repository 级凭据模式）**：若凭据存放在 Repository 级而非 Environment 中，可在 caller 的 `release` Job 改用显式 `secrets:` 块传参（无需 `secrets: inherit`）：
+     ```yaml
+     secrets:
+       APP_KEYCHAIN_BASE64: ${{ secrets.APP_KEYCHAIN_BASE64 }}
+       APP_KEYCHAIN_PASSWORD: ${{ secrets.APP_KEYCHAIN_PASSWORD }}
+       SPARKLE_PRIVATE_KEY: ${{ secrets.SPARKLE_PRIVATE_KEY }}
+       MODA_R2_UPLOAD_TOKEN: ${{ secrets.MODA_R2_UPLOAD_TOKEN }}
+     ```
+- **向后兼容过渡**：存量调用方仍可通过 `keychain_base64_secret` / `keychain_password_secret` / `sparkle_private_key_secret` 等可选输入（默认空字符串）或旧直传凭据平滑过渡；当存在 `APP_KEYCHAIN_BASE64` / `APP_KEYCHAIN_PASSWORD` / `MODA_R2_UPLOAD_TOKEN` 时优先使用新配置。
 
 ### 证书 SHA-256 指纹校验策略
 - `require_signing_cert_sha256` 默认 `true`（默认安全开启）。

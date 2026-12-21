@@ -122,18 +122,24 @@ on:
         description: 'ModaInnovation/.github 共享脚本检出引用（必须显式锁定为 40 位小写 SHA，且与 uses 中的 @ref 一致）'
         type: string
         required: true
+    # 凭据作用域说明（GitHub Actions 限制调用可复用工作流的 Job 不能声明 environment:）：
+    # 1. 推荐（Environment 隔离模式）：将 4 个发布凭据仅存放在受 tag 保护的 release_environment（默认 macos-release）中，
+    #    仓级/组织级零敏感凭据；调用方仅在 release Job 使用 `secrets: inherit`（ci 与 verify-downloads 严禁使用），
+    #    由 sign-and-publish 绑定 environment 后读取。
+    # 2. 备选（Repository 级凭据模式）：若凭据存放在 Repository 级，调用方在 release Job 通过显式 `secrets:` 传入
+    #    APP_KEYCHAIN_BASE64、APP_KEYCHAIN_PASSWORD、SPARKLE_PRIVATE_KEY、MODA_R2_UPLOAD_TOKEN。
     secrets:
       APP_KEYCHAIN_BASE64:
-        description: '正式签名钥匙串（Base64，推荐显式传入）'
+        description: '正式签名钥匙串（Base64；Environment 隔离模式与 Repository 显式传参均适用）'
         required: false
       APP_KEYCHAIN_PASSWORD:
-        description: '正式签名钥匙串密码（推荐显式传入）'
+        description: '正式签名钥匙串密码（Environment 隔离模式与 Repository 显式传参均适用）'
         required: false
       SPARKLE_PRIVATE_KEY:
-        description: 'Sparkle Ed25519 私钥（推荐显式传入）'
+        description: 'Sparkle Ed25519 私钥（Environment 隔离模式与 Repository 显式传参均适用）'
         required: false
       MODA_R2_UPLOAD_TOKEN:
-        description: '按应用前缀隔离的 R2 上传代理令牌（推荐显式传入，优先于旧 Cloudflare R2 直传凭据）'
+        description: '按应用前缀隔离的 R2 上传代理令牌（优先于旧 Cloudflare R2 直传凭据）'
         required: false
       SIGNING_CERT_SHA256:
         description: '可选：正式签名证书 SHA-256 指纹（也可通过非机密输入 signing_cert_sha256 传入）'
@@ -360,7 +366,7 @@ jobs:
           MODA_SIGNING_DIR: ${{ runner.temp }}/moda-signing
           KEYCHAIN_BASE64: ${{ secrets.APP_KEYCHAIN_BASE64 || (inputs.keychain_base64_secret != '' && secrets[inputs.keychain_base64_secret]) || secrets.KEYCHAIN_BASE64 }}
           KEYCHAIN_PASSWORD: ${{ secrets.APP_KEYCHAIN_PASSWORD || (inputs.keychain_password_secret != '' && secrets[inputs.keychain_password_secret]) || secrets.KEYCHAIN_PASSWORD }}
-          SPARKLE_KEY: ${{ secrets.SPARKLE_PRIVATE_KEY || (inputs.sparkle_private_key_secret != '' && secrets[inputs.sparkle_private_key_secret]) || '' }}
+          SPARKLE_KEY: ${{ (inputs.sparkle_private_key_secret != '' && secrets[inputs.sparkle_private_key_secret]) || secrets.SPARKLE_PRIVATE_KEY || '' }}
           SIGNING_CERT_SHA256: ${{ (inputs.signing_cert_sha256_secret != '' && secrets[inputs.signing_cert_sha256_secret]) || secrets.SIGNING_CERT_SHA256 || inputs.signing_cert_sha256 }}
           REQUIRE_SIGNING_CERT_SHA256: ${{ inputs.require_signing_cert_sha256 }}
         run: bash _moda-infra/scripts/macos/prepare-signing.sh

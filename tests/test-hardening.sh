@@ -446,6 +446,9 @@ assert ".build/signing" not in rel_text, "macos-release.yml must never place sig
 assert "unsigned_app_artifact: ${{ steps.pack_unsigned.outputs.artifact_name }}" in rel_text
 assert "name: ${{ needs.build.outputs.unsigned_app_artifact }}" in rel_text
 assert "\n  build:\n" in rel_text and "\n  sign-and-publish:\n" in rel_text
+build_section = rel_text.split("\n  build:\n", 1)[1].split("\n  sign-and-publish:\n", 1)[0]
+assert "secrets." not in build_section and "secrets[" not in build_section, "build job must not access any secrets"
+assert "\n    environment:" not in build_section, "build job must not bind release_environment"
 sign_section = rel_text.split("\n  sign-and-publish:\n", 1)[1]
 assert "./build.sh" not in sign_section, "sign-and-publish must never invoke caller ./build.sh"
 assert "MODA_POST_BUNDLE_SCRIPT" not in sign_section, "sign-and-publish must never invoke post_bundle_script"
@@ -482,6 +485,7 @@ for legacy_input in ("keychain_base64_secret", "keychain_password_secret"):
 
 assert "KEYCHAIN_BASE64: ${{ secrets.APP_KEYCHAIN_BASE64 || (inputs.keychain_base64_secret != '' && secrets[inputs.keychain_base64_secret]) || secrets.KEYCHAIN_BASE64 }}" in sign_section
 assert "KEYCHAIN_PASSWORD: ${{ secrets.APP_KEYCHAIN_PASSWORD || (inputs.keychain_password_secret != '' && secrets[inputs.keychain_password_secret]) || secrets.KEYCHAIN_PASSWORD }}" in sign_section
+assert "SPARKLE_KEY: ${{ (inputs.sparkle_private_key_secret != '' && secrets[inputs.sparkle_private_key_secret]) || secrets.SPARKLE_PRIVATE_KEY || '' }}" in sign_section
 
 # macos-ci.yml and macos-verify-distribution.yml must not require any secrets
 for no_secret_wf in ("macos-ci.yml", "macos-verify-distribution.yml"):
@@ -489,10 +493,10 @@ for no_secret_wf in ("macos-ci.yml", "macos-verify-distribution.yml"):
     assert "\n    secrets:" not in t, f"{no_secret_wf} should not declare workflow_call.secrets"
     assert "secrets." not in t and "secrets[" not in t, f"{no_secret_wf} should not reference secrets"
 
-# README.md must not recommend secrets: inherit and must document explicit secrets & proxy URL
+# README.md must document Environment isolation mode, explicit secrets, and locked proxy URL
 readme_text = open(os.path.join(root, "README.md"), encoding="utf-8").read()
-assert "secrets: inherit" not in readme_text, "README.md must not recommend secrets: inherit"
 for doc_token in (
+    "macos-release",
     "APP_KEYCHAIN_BASE64",
     "APP_KEYCHAIN_PASSWORD",
     "SPARKLE_PRIVATE_KEY",
