@@ -267,6 +267,8 @@ for forbidden in ("product_index", "product-index", "product_id", "PRODUCT_INDEX
     assert forbidden not in rel_text, f"macos-release.yml still contains {forbidden}"
 assert "CLOUDFLARE_API_BASE_URL: https://api.cloudflare.com/client/v4" in rel_text
 assert "MODA_SIGNING_DIR: ${{ runner.temp }}/moda-signing" in rel_text
+assert 'MODA_SIGNING_DIR=$RUNNER_TEMP/moda-signing' in rel_text
+assert ".build/signing" not in rel_text, "macos-release.yml must never place signing dir inside workspace"
 assert "\n  build:\n" in rel_text and "\n  sign-and-publish:\n" in rel_text
 sign_section = rel_text.split("\n  sign-and-publish:\n", 1)[1]
 assert "./build.sh" not in sign_section, "sign-and-publish must never invoke caller ./build.sh"

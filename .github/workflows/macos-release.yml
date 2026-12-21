@@ -161,7 +161,6 @@ jobs:
       DEVELOPER_DIR: ${{ inputs.developer_dir }}
       GH_REPO: ${{ github.repository }}
       MODA_INFRA_DIR: ${{ github.workspace }}/_moda-infra
-      MODA_OUTPUT_DIR: ${{ runner.temp }}/unsigned-build
       MODA_APP_NAME: ${{ inputs.app_name }}
       MODA_BUILD_MODE: ${{ inputs.build_mode }}
       MODA_COMPILE_SCRIPT: ${{ inputs.compile_script }}
@@ -213,7 +212,9 @@ jobs:
           fetch-depth: 1
           persist-credentials: false
       - name: 解析应用配置
-        run: bash _moda-infra/scripts/macos/resolve-env.sh >> "$GITHUB_ENV"
+        run: |
+          bash _moda-infra/scripts/macos/resolve-env.sh >> "$GITHUB_ENV"
+          echo "MODA_OUTPUT_DIR=$RUNNER_TEMP/unsigned-build" >> "$GITHUB_ENV"
       - name: 校验标签祖先关系
         run: |
           git merge-base --is-ancestor HEAD origin/main
@@ -264,8 +265,6 @@ jobs:
       DEVELOPER_DIR: ${{ inputs.developer_dir }}
       GH_REPO: ${{ github.repository }}
       MODA_INFRA_DIR: ${{ github.workspace }}/_moda-infra
-      MODA_SIGNING_DIR: ${{ runner.temp }}/moda-signing
-      MODA_OUTPUT_DIR: ${{ runner.temp }}/moda-release
       MODA_APP_NAME: ${{ inputs.app_name }}
       MODA_RELEASE_NOTES: ${{ inputs.release_notes }}
     steps:
@@ -311,8 +310,11 @@ jobs:
           sparse-checkout-cone-mode: true
           fetch-depth: 1
           persist-credentials: false
-      - name: 解析应用配置
-        run: bash _moda-infra/scripts/macos/resolve-env.sh >> "$GITHUB_ENV"
+      - name: 解析应用配置（隔离签名与发布输出目录至 RUNNER_TEMP）
+        run: |
+          bash _moda-infra/scripts/macos/resolve-env.sh >> "$GITHUB_ENV"
+          echo "MODA_SIGNING_DIR=$RUNNER_TEMP/moda-signing" >> "$GITHUB_ENV"
+          echo "MODA_OUTPUT_DIR=$RUNNER_TEMP/moda-release" >> "$GITHUB_ENV"
       - name: 校验标签并获取上次发布的清单
         env:
           GH_TOKEN: ${{ github.token }}
@@ -343,6 +345,7 @@ jobs:
           echo "MODA_UNSIGNED_APP=$unsigned_app" >> "$GITHUB_ENV"
       - name: 准备签名身份
         env:
+          MODA_SIGNING_DIR: ${{ runner.temp }}/moda-signing
           KEYCHAIN_BASE64: ${{ secrets[inputs.keychain_base64_secret] || secrets.KEYCHAIN_BASE64 }}
           KEYCHAIN_PASSWORD: ${{ secrets[inputs.keychain_password_secret] || secrets.KEYCHAIN_PASSWORD }}
           SPARKLE_KEY: ${{ secrets[inputs.sparkle_private_key_secret] || secrets.SPARKLE_PRIVATE_KEY }}
@@ -351,6 +354,7 @@ jobs:
         run: bash _moda-infra/scripts/macos/prepare-signing.sh
       - name: 校验版本、签名打包并生成更新清单
         env:
+          MODA_SIGNING_DIR: ${{ runner.temp }}/moda-signing
           MODA_R2_PUBLIC_BASE_URL: ${{ inputs.r2_public_base_url }}
           MODA_R2_APP_SLUG: ${{ inputs.r2_app_slug }}
         run: |
@@ -360,7 +364,7 @@ jobs:
           bash _moda-infra/scripts/macos/appcast.sh
       - name: 清理签名文件
         if: always()
-        run: rm -rf -- "$MODA_SIGNING_DIR" "$RUNNER_TEMP/${MODA_APP_NAME}.cer"
+        run: rm -rf -- "${{ runner.temp }}/moda-signing" "$RUNNER_TEMP/${MODA_APP_NAME:-}.cer"
       - name: 发布已校验的 GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
