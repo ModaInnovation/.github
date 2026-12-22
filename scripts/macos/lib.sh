@@ -24,8 +24,18 @@ moda_load_config() {
     if [[ -z "${MODA_APP_NAME:-}" ]]; then
         MODA_APP_NAME=$(plutil -extract CFBundleName raw "$plist")
     fi
-    if [[ ! "$MODA_APP_NAME" =~ ^[A-Za-z0-9._-]+$ || "$MODA_APP_NAME" == *".."* ]]; then
+    if [[ ! "$MODA_APP_NAME" =~ ^[A-Za-z0-9]([A-Za-z0-9._-]| [A-Za-z0-9._-])*$ || "$MODA_APP_NAME" == *".."* ]]; then
         echo "无效的应用名称：$MODA_APP_NAME" >&2
+        exit 1
+    fi
+
+    if [[ -z "${MODA_EXECUTABLE_NAME:-}" ]]; then
+        if ! MODA_EXECUTABLE_NAME=$(plutil -extract CFBundleExecutable raw "$plist" 2>/dev/null); then
+            MODA_EXECUTABLE_NAME="$MODA_APP_NAME"
+        fi
+    fi
+    if [[ ! "$MODA_EXECUTABLE_NAME" =~ ^[A-Za-z0-9]([A-Za-z0-9._-]| [A-Za-z0-9._-])*$ || "$MODA_EXECUTABLE_NAME" == *".."* ]]; then
+        echo "无效的可执行文件名称：$MODA_EXECUTABLE_NAME" >&2
         exit 1
     fi
 
@@ -40,7 +50,7 @@ moda_load_config() {
     fi
 
     if [[ -z "${MODA_APP_SLUG:-}" ]]; then
-        MODA_APP_SLUG=$(printf '%s' "$MODA_APP_NAME" | tr '[:upper:]' '[:lower:]')
+        MODA_APP_SLUG=$(printf '%s' "$MODA_APP_NAME" | tr '[:upper:]' '[:lower:]' | tr -d ' ')
     fi
     if [[ -z "${MODA_ENV_PREFIX:-}" ]]; then
         MODA_ENV_PREFIX=$(printf '%s' "$MODA_APP_SLUG" | tr '[:lower:]' '[:upper:]' | tr -c 'A-Z0-9' '_')
@@ -62,7 +72,7 @@ moda_load_config() {
     MODA_SIGN_IDENTITY="$(moda_env_var SIGN_IDENTITY)"
     MODA_PREBUILT="$(moda_env_var PREBUILT)"
 
-    export MODA_INFO_PLIST MODA_APP_NAME MODA_APP_SLUG MODA_ENV_PREFIX MODA_BUNDLE_ID
+    export MODA_INFO_PLIST MODA_APP_NAME MODA_EXECUTABLE_NAME MODA_APP_SLUG MODA_ENV_PREFIX MODA_BUNDLE_ID
     export MODA_SIGNING_CERT_NAME MODA_ARTIFACT_NAME
     export MODA_OUTPUT_DIR MODA_SIGNING_DIR MODA_SIGN_IDENTITY MODA_PREBUILT
 }
