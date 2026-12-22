@@ -170,15 +170,35 @@ fi
 if [[ ${#extra_resources[@]} -gt 0 ]]; then
     mkdir -p "$app/Contents/Resources"
     for extra_res in "${extra_resources[@]}"; do
-        if [[ -L "$extra_res" || ! -e "$extra_res" ]]; then
+        if [[ -z "$extra_res" || -L "$extra_res" || ! -e "$extra_res" ]]; then
             echo "无效的附加资源路径（禁止符号链接或缺失）：$extra_res" >&2
             exit 1
         fi
         res_base=$(basename "$extra_res")
-        rm -rf -- "$app/Contents/Resources/$res_base"
+        if [[ -z "$res_base" || "$res_base" == "." || "$res_base" == ".." || "$res_base" == "/" || "$res_base" == *"/"* ]]; then
+            echo "无效的附加资源名称：$extra_res" >&2
+            exit 1
+        fi
         if [[ -d "$extra_res" ]]; then
+            python3 - "$extra_res" <<'PY'
+import os, stat, sys
+root = os.path.realpath(sys.argv[1])
+for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+    for name in list(dirnames) + list(filenames):
+        full = os.path.join(dirpath, name)
+        st = os.lstat(full)
+        if stat.S_ISLNK(st.st_mode):
+            target = os.readlink(full)
+            if os.path.isabs(target):
+                raise SystemExit(f"附加资源目录包含绝对符号链接：{full} -> {target}")
+            resolved = os.path.realpath(full)
+            if resolved != root and not resolved.startswith(root + os.sep):
+                raise SystemExit(f"附加资源目录包含越界符号链接：{full} -> {resolved}")
+PY
+            rm -rf -- "$app/Contents/Resources/$res_base"
             ditto --noextattr --norsrc "$extra_res" "$app/Contents/Resources/$res_base"
         else
+            rm -rf -- "$app/Contents/Resources/$res_base"
             cp -X "$extra_res" "$app/Contents/Resources/$res_base"
         fi
     done

@@ -3,7 +3,7 @@ set -euo pipefail
 umask 077
 
 # Moda Innovation macOS 自更新门禁脚本（PR / Release 模式）：
-# 1. 校验 Info.plist 必填 Sparkle 键与类型（R2-only / 私有仓模式严禁 GitHub URL）
+# 1. 校验 Info.plist 必填 Sparkle 键、类型与占位符拦截（R2-only / 私有仓模式严禁 GitHub 系域名）
 # 2. Release 模式校验 SUPublicEDKey 与 SPARKLE_PRIVATE_KEY 派生公钥严格一致
 # 3. 校验 CFBundleVersion 严格大于线上 appcast.xml 当前最高 sparkle:version（仅 404 + --allow-initial-release 放行；错误一律 fail-closed）
 
@@ -65,6 +65,9 @@ from urllib.parse import urlsplit
 
 plist_path, disallow_gh_str, expected_feed, expected_tag, meta_out = sys.argv[1:6]
 disallow_gh = disallow_gh_str == "true"
+GITHUB_DOMAINS = ("github.com", "githubusercontent.com", "github.io", "githubassets.com", "github.dev", "githubapp.com")
+HOST_RE = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+")
+VER_RE = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?")
 errors = []
 
 try:
@@ -76,15 +79,24 @@ if not isinstance(data, dict):
     raise SystemExit(f"错误：Info.plist 根节点必须为 dict：{plist_path}")
 
 def is_github_host(host: str) -> bool:
-    return host in ("github.com", "githubusercontent.com") or host.endswith((".github.com", ".githubusercontent.com"))
+    return host in GITHUB_DOMAINS or any(host.endswith("." + d) for d in GITHUB_DOMAINS)
+
+for k, v in data.items():
+    if isinstance(v, str) and ("$(" in v or "${" in v):
+        errors.append(f"Info.plist 键 {k} 包含未展开占位符（$( 或 ${{）：{v!r}")
 
 bundle_id = data.get("CFBundleIdentifier")
 if not isinstance(bundle_id, str) or not re.fullmatch(r"[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)+", bundle_id):
     errors.append(f"CFBundleIdentifier 缺失或格式无效：{bundle_id!r}")
 
 short_version = data.get("CFBundleShortVersionString")
-if not isinstance(short_version, str) or not short_version.strip():
-    errors.append(f"CFBundleShortVersionString 缺失或为空：{short_version!r}")
+if (
+    not isinstance(short_version, str)
+    or any(ch.isspace() or ord(ch) < 0x20 for ch in short_version)
+    or ".." in short_version
+    or not VER_RE.fullmatch(short_version)
+):
+    errors.append(f"CFBundleShortVersionString 缺失或格式无效（须为 X.Y.Z）：{short_version!r}")
 
 bundle_version = data.get("CFBundleVersion")
 if not isinstance(bundle_version, str) or not re.fullmatch(r"[1-9][0-9]*", bundle_version):
@@ -99,8 +111,8 @@ if expected_tag:
 feed_url = data.get("SUFeedURL")
 if not isinstance(feed_url, str) or not feed_url:
     errors.append("缺少必填 Sparkle 键：SUFeedURL")
-elif any(ch.isspace() or ord(ch) < 0x20 for ch in feed_url):
-    errors.append(f"SUFeedURL 包含非法空白或控制字符：{feed_url!r}")
+elif any(ch.isspace() or ord(ch) < 0x20 for ch in feed_url) or "$(" in feed_url or "${" in feed_url:
+    errors.append(f"SUFeedURL 包含非法字符或未展开占位符：{feed_url!r}")
 else:
     parts = urlsplit(feed_url)
     host = (parts.hostname or "").lower().rstrip(".")
@@ -108,8 +120,8 @@ else:
         errors.append(f"SUFeedURL 必须使用 https:// 协议：{feed_url}")
     if parts.username is not None or parts.password is not None or "@" in parts.netloc:
         errors.append(f"SUFeedURL 禁止包含 userinfo（@）：{feed_url}")
-    if not host or len(host) > 253 or not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*", host):
-        errors.append(f"SUFeedURL 主机名无效：{feed_url}")
+    if not host or len(host) > 253 or not HOST_RE.fullmatch(host):
+        errors.append(f"SUFeedURL 主机名无效（需为合法多段域名）：{feed_url}")
     elif disallow_gh and is_github_host(host):
         errors.append(f"私有仓 / R2-only 模式严禁 SUFeedURL 指向 GitHub（{host}）：{feed_url}")
     if not parts.path or parts.path == "/":
@@ -182,36 +194,63 @@ guard derived == CommandLine.arguments[2] else {
     echo "Release 模式 Ed25519 公私钥配对校验通过。"
 fi
 
+validate_remote_url() {
+    local label=$1 url=$2 allow_lb=$3 disallow_gh=$4
+    python3 - "$label" "$url" "$allow_lb" "$disallow_gh" <<'PY'
+import re, sys
+from urllib.parse import urlsplit
+
+label, url, allow_lb_str, disallow_gh_str = sys.argv[1:5]
+allow_lb = allow_lb_str == "true"
+disallow_gh = disallow_gh_str == "true"
+GITHUB_DOMAINS = ("github.com", "githubusercontent.com", "github.io", "githubassets.com", "github.dev", "githubapp.com")
+HOST_RE = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+")
+
+if not url or any(ch.isspace() or ord(ch) < 0x20 for ch in url) or "$(" in url or "${" in url:
+    raise SystemExit(f"门禁失败：{label} 包含非法空白、控制字符或占位符：{url!r}")
+parts = urlsplit(url)
+if parts.username is not None or parts.password is not None or "@" in parts.netloc:
+    raise SystemExit(f"门禁失败：{label} 禁止包含 userinfo（@）：{url}")
+scheme = parts.scheme.lower()
+host = (parts.hostname or "").lower().rstrip(".")
+if scheme == "http" and allow_lb and re.fullmatch(r"127\.0\.0\.1:[0-9]+", parts.netloc) and parts.path.startswith("/"):
+    raise SystemExit(0)
+if scheme != "https":
+    raise SystemExit(f"门禁失败：{label} 必须使用 https:// 协议：{url}")
+if not host or len(host) > 253 or not HOST_RE.fullmatch(host):
+    raise SystemExit(f"门禁失败：{label} 主机名无效：{url}")
+if disallow_gh and (host in GITHUB_DOMAINS or any(host.endswith("." + d) for d in GITHUB_DOMAINS)):
+    raise SystemExit(f"门禁失败：R2-only 模式严禁 {label} 指向 GitHub（{host}）：{url}")
+if not parts.path or parts.path == "/":
+    raise SystemExit(f"门禁失败：{label} 缺少具体路径：{url}")
+PY
+}
+
 if [[ "$check_remote_version" == true ]]; then
     command -v curl >/dev/null 2>&1 || die "远端 appcast.xml 校验需要 curl。"
     target_remote_url="${remote_appcast_url:-$feed_url}"
     allow_loopback=false
     if is_truthy "${MODA_TEST_ALLOW_LOOPBACK_URL:-}" || is_truthy "${MODA_R2_TEST_ALLOW_LOOPBACK_API:-}"; then allow_loopback=true; fi
 
-    if [[ "$target_remote_url" =~ ^https://[^[:space:]]+$ ]]; then
-        if [[ "$disallow_github_feed" == true ]]; then
-            python3 - "$target_remote_url" <<'PY'
-import sys
-from urllib.parse import urlsplit
-host = (urlsplit(sys.argv[1]).hostname or "").lower().rstrip(".")
-if host in ("github.com", "githubusercontent.com") or host.endswith((".github.com", ".githubusercontent.com")):
-    raise SystemExit(f"门禁失败：R2-only 模式严禁远端 appcast 指向 GitHub（{host}）：{sys.argv[1]}")
-PY
-        fi
-    elif [[ "$allow_loopback" == true && "$target_remote_url" =~ ^http://127\.0\.0\.1:[0-9]+/[^[:space:]]*$ ]]; then
-        :
-    else
-        die "无效的远端 appcast URL（必须为 https://）：$target_remote_url"
-    fi
+    validate_remote_url "远端 appcast URL" "$target_remote_url" "$allow_loopback" "$disallow_github_feed"
 
     remote_xml="$tmp_dir/remote-appcast.xml"
     curl_rc=0
     if [[ "$target_remote_url" == https://* ]]; then
-        http_code=$(curl -sSL --proto '=https' --proto-redir '=https' --connect-timeout 15 --max-time 30 -o "$remote_xml" -w '%{http_code}' "$target_remote_url") || curl_rc=$?
+        curl_meta=$(curl -sSL --proto '=https' --proto-redir '=https' --connect-timeout 15 --max-time 30 -o "$remote_xml" -w '%{http_code}\t%{url_effective}' "$target_remote_url") || curl_rc=$?
     else
-        http_code=$(curl -sS --connect-timeout 15 --max-time 30 -o "$remote_xml" -w '%{http_code}' "$target_remote_url") || curl_rc=$?
+        curl_meta=$(curl -sS --connect-timeout 15 --max-time 30 -o "$remote_xml" -w '%{http_code}\t%{url_effective}' "$target_remote_url") || curl_rc=$?
     fi
     (( curl_rc == 0 )) || die "拉取远端 appcast.xml 失败（curl 退出码 ${curl_rc}，fail-closed）：${target_remote_url}"
+
+    IFS=$'\t' read -r http_code effective_url <<< "$curl_meta"
+    effective_allow_lb=false
+    if [[ "$allow_loopback" == true && "$target_remote_url" == http://127.0.0.1:* ]]; then
+        effective_allow_lb=true
+    fi
+    if [[ "$disallow_github_feed" == true ]]; then
+        validate_remote_url "远端 appcast 重定向最终落点" "${effective_url:-}" "$effective_allow_lb" "true"
+    fi
 
     if [[ "$http_code" == "404" ]]; then
         if [[ "$allow_initial_release" == true ]]; then
@@ -229,7 +268,11 @@ xml_path, expected_bundle_id, local_ver_str, remote_url = sys.argv[1:5]
 NS = "http://www.andymatuschak.org/xml-namespaces/sparkle"
 VER_TAG, BID_TAG = f"{{{NS}}}version", f"{{{NS}}}bundleIdentifier"
 
-raw = open(xml_path, "r", encoding="utf-8").read()
+try:
+    raw = open(xml_path, "r", encoding="utf-8").read()
+except UnicodeDecodeError as exc:
+    raise SystemExit(f"门禁失败：远端 appcast.xml 非合法 UTF-8 编码（{remote_url}）：{exc}")
+
 if not raw.strip():
     raise SystemExit(f"门禁失败：远端 appcast.xml 内容为空（{remote_url}）。")
 try:
@@ -241,7 +284,9 @@ channel = root.find("channel")
 if channel is None:
     raise SystemExit(f"门禁失败：远端 appcast.xml 缺少 <channel>（{remote_url}）。")
 remote_bundle = (channel.findtext(BID_TAG) or "").strip()
-if remote_bundle and remote_bundle != expected_bundle_id:
+if not remote_bundle:
+    raise SystemExit(f"门禁失败：远端 appcast.xml 缺少 <sparkle:bundleIdentifier>（{remote_url}）。")
+if remote_bundle != expected_bundle_id:
     raise SystemExit(f"门禁失败：远端 bundleIdentifier ({remote_bundle}) 与应用 ({expected_bundle_id}) 不匹配。")
 
 items = channel.findall("item")

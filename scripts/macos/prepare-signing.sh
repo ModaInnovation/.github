@@ -45,7 +45,23 @@ chmod 700 "$MODA_SIGNING_DIR"
 keychain="$MODA_SIGNING_DIR/${MODA_APP_NAME}.keychain-db"
 public_cer="$MODA_SIGNING_DIR/public.cer"
 p12_file="$MODA_SIGNING_DIR/identity.p12"
-trap 'rm -f -- "$public_cer" "$p12_file"' EXIT
+prepared_ok=false
+cleanup() {
+    rm -f -- "$public_cer" "$p12_file"
+    if [[ "$prepared_ok" != true ]]; then
+        if [[ -f "$keychain" ]]; then
+            /usr/bin/security lock-keychain "$keychain" >/dev/null 2>&1 || true
+            /usr/bin/security delete-keychain "$keychain" >/dev/null 2>&1 || true
+            rm -f -- "$keychain"
+        fi
+        rm -f -- \
+            "$MODA_SIGNING_DIR/unlock" \
+            "$MODA_SIGNING_DIR/cert.pem" \
+            "$MODA_SIGNING_DIR/identity.sha1" \
+            "$MODA_SIGNING_DIR/sparkle.ed25519"
+    fi
+}
+trap cleanup EXIT
 
 printf '%s' "$sparkle_key" > "$MODA_SIGNING_DIR/sparkle.ed25519"
 
@@ -66,7 +82,7 @@ if [[ -z "${KEYCHAIN_BASE64:-}" && -n "$cert_p12_b64" ]]; then
     /usr/bin/security create-keychain -p "$keychain_pw" "$keychain"
     /usr/bin/security set-keychain-settings -lut 21600 "$keychain"
     /usr/bin/security unlock-keychain -p "$keychain_pw" "$keychain"
-    /usr/bin/security import "$p12_file" -P "$cert_p12_pw" -A -t cert -f pkcs12 -k "$keychain"
+    /usr/bin/security import "$p12_file" -P "$cert_p12_pw" -T /usr/bin/codesign -T /usr/bin/security -t cert -f pkcs12 -k "$keychain"
     /usr/bin/security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$keychain_pw" "$keychain" >/dev/null
     rm -f -- "$p12_file"
 
@@ -109,7 +125,7 @@ m = re.search(rf'^\s*\d+\)\s+{re.escape(sha1)}\s+"[^"]*"(.*)$', os.environ["KEYC
 if m is None:
     raise SystemExit("匹配的证书缺少可用的代码签名私钥身份。")
 status = m.group(1).upper()
-for forbidden in ("CSSMERR_TP_CERT_EXPIRED", "CSSMERR_TP_CERT_REVOKED"):
+for forbidden in ("CSSMERR_TP_CERT_EXPIRED", "CSSMERR_TP_CERT_REVOKED", "CSSMERR_TP_CERT_NOT_VALID_YET"):
     if forbidden in status:
         raise SystemExit(f"签名证书状态异常（{forbidden}）。")
 
@@ -119,6 +135,7 @@ with open(cert_out, "w", encoding="utf-8") as fh:
     fh.write(pem + "\n")
 PY
     /usr/bin/security lock-keychain "$keychain"
+    prepared_ok=true
     exit 0
 fi
 
@@ -150,3 +167,4 @@ fi
 
 /usr/bin/openssl x509 -in "$public_cer" -noout -fingerprint -sha1 | cut -d= -f2 | tr -d ':' > "$MODA_SIGNING_DIR/identity.sha1"
 rm -f -- "$public_cer"
+prepared_ok=true

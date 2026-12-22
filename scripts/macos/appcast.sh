@@ -57,9 +57,6 @@ fi
 if [[ -n "$dmg_override" ]]; then
     dmg="$dmg_override"
     name=$(basename "$dmg")
-    if [[ -z "${MODA_OUTPUT_DIR:-}" ]]; then
-        output_dir=$(dirname "$dmg")
-    fi
 else
     name="${dmg_name:-${MODA_APP_NAME}-${version}-arm64.dmg}"
     dmg="$output_dir/$name"
@@ -133,15 +130,22 @@ r2_url="${r2_base}/${r2_slug}/${tag}/${encoded_name}"
 
 if [[ "$r2_only" == true ]]; then
     python3 - "$feed" "$r2_url" <<'PY'
-import sys
+import re, sys
 from urllib.parse import urlsplit
 
+GITHUB_DOMAINS = ("github.com", "githubusercontent.com", "github.io", "githubassets.com", "github.dev", "githubapp.com")
+HOST_RE = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+")
+
 def assert_non_github_https(label: str, url: str) -> None:
+    if any(ch.isspace() or ord(ch) < 0x20 for ch in url):
+        raise SystemExit(f"R2-only 模式拒绝含空白或控制字符的 {label}：{url!r}")
     parts = urlsplit(url)
     host = (parts.hostname or "").lower().rstrip(".")
-    if parts.scheme.lower() != "https" or not host:
-        raise SystemExit(f"R2-only 模式要求 {label} 为合法 https:// URL：{url}")
-    if host in ("github.com", "githubusercontent.com") or host.endswith(".github.com") or host.endswith(".githubusercontent.com"):
+    if parts.scheme.lower() != "https" or parts.username is not None or parts.password is not None or "@" in parts.netloc:
+        raise SystemExit(f"R2-only 模式要求 {label} 为无 userinfo 的合法 https:// URL：{url}")
+    if not host or len(host) > 253 or not HOST_RE.fullmatch(host):
+        raise SystemExit(f"R2-only 模式要求 {label} 为合法多段域名：{url}")
+    if host in GITHUB_DOMAINS or any(host.endswith("." + d) for d in GITHUB_DOMAINS):
         raise SystemExit(f"R2-only / 私有仓模式严禁 {label} 指向 GitHub（{host}）：{url}")
 
 assert_non_github_https("SUFeedURL", sys.argv[1])
@@ -184,7 +188,7 @@ if [[ "$r2_only" == true ]]; then
     write_and_sign_appcast "$r2_url" "$work_dir/appcast-r2.xml" "$dest"
     echo "$dest"
 else
-    url="${feed%/latest/download/appcast.xml}/download/${tag}/$name"
+    url="${feed%/latest/download/appcast.xml}/download/${tag}/${encoded_name}"
     write_and_sign_appcast "$url" "$work_dir/appcast.xml" "$output_dir/appcast.xml"
     write_and_sign_appcast "$r2_url" "$work_dir/appcast-r2.xml" "$output_dir/appcast-r2.xml"
     echo "$output_dir/appcast.xml"

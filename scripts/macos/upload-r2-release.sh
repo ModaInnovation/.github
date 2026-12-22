@@ -49,6 +49,7 @@ usage() {
   --no-overwrite-immutable  上传前校验不可变 DMG/.sha256 公网返回 HTTP 404，拒绝覆盖已发布版本
   --skip-appcast            跳过上传 appcast.xml（如预发布版本）
   --skip-latest             跳过上传 latest.json（如预发布版本）
+  --allow-prerelease-pointers 允许预发布标签（含 -）更新生产 appcast.xml / latest.json（默认 fail-closed）
   --dry-run                 仅校验输入、生成元数据并打印上传计划，不实际上传
   -h, --help                显示帮助
 EOF
@@ -122,8 +123,9 @@ verify_public=""
 no_overwrite_immutable=false
 skip_appcast=false
 skip_latest=false
-verify_attempts="${R2_VERIFY_ATTEMPTS:-5}"
-verify_delay="${R2_VERIFY_DELAY_SECONDS:-2}"
+allow_prerelease_pointers=false
+verify_attempts="${R2_VERIFY_ATTEMPTS:-15}"
+verify_delay="${R2_VERIFY_DELAY_SECONDS:-5}"
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -144,6 +146,7 @@ while [[ $# -gt 0 ]]; do
         --no-overwrite-immutable) no_overwrite_immutable=true; shift ;;
         --skip-appcast) skip_appcast=true; shift ;;
         --skip-latest) skip_latest=true; shift ;;
+        --allow-prerelease-pointers) allow_prerelease_pointers=true; shift ;;
         --dry-run) dry_run=true; shift ;;
         -h|--help) usage; exit 0 ;;
         *) die "未知参数：$1" ;;
@@ -165,6 +168,27 @@ api_base_url="${api_base_url%/}"
 proxy_url="${proxy_url%/}"
 
 [[ "$public_base_url" =~ ^https://[^[:space:]]+$ ]] || die "无效的公网基址（必须以 https:// 开头）：$public_base_url"
+if [[ "$r2_only" == true ]]; then
+    command -v python3 >/dev/null 2>&1 || die "R2-only 模式校验需要 python3。"
+    python3 - "$public_base_url" <<'PY'
+import re, sys
+from urllib.parse import urlsplit
+
+url = sys.argv[1]
+GITHUB_DOMAINS = ("github.com", "githubusercontent.com", "github.io", "githubassets.com", "github.dev", "githubapp.com")
+HOST_RE = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+")
+if any(ch.isspace() or ord(ch) < 0x20 for ch in url):
+    raise SystemExit(f"错误：R2-only 模式拒绝含空白或控制字符的 --public-base-url：{url!r}")
+parts = urlsplit(url)
+host = (parts.hostname or "").lower().rstrip(".")
+if parts.scheme.lower() != "https" or parts.username is not None or parts.password is not None or "@" in parts.netloc:
+    raise SystemExit(f"错误：R2-only 模式要求 --public-base-url 为无 userinfo 的合法 https:// URL：{url}")
+if not host or len(host) > 253 or not HOST_RE.fullmatch(host):
+    raise SystemExit(f"错误：R2-only 模式要求 --public-base-url 主机名为合法多段域名：{url}")
+if host in GITHUB_DOMAINS or any(host.endswith("." + d) for d in GITHUB_DOMAINS):
+    raise SystemExit(f"错误：R2-only / 私有仓模式严禁 --public-base-url 指向 GitHub（{host}）：{url}")
+PY
+fi
 [[ "$bucket" =~ ^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$ ]] || die "无效的 R2 桶名：$bucket"
 
 # 严格锁定 R2 上传代理基址：始终拒绝任意外部域名，回环仅在显式设置 MODA_R2_TEST_ALLOW_LOOPBACK_API=1/true 时允许 http://127.0.0.1:<port>/...
@@ -206,6 +230,12 @@ slug=$(printf '%s' "$slug" | tr '[:upper:]' '[:lower:]')
 [[ "$tag" != "." && "$tag" != *"/"* && "$tag" != *".."* && ! "$tag" =~ [[:space:]] ]] || die "无效的发布标签：$tag"
 version="${tag#v}"
 [[ -n "$version" ]] || die "发布标签去掉 v 前缀后版本为空：$tag"
+
+if [[ "$tag" == *-* && "$allow_prerelease_pointers" == false ]]; then
+    if [[ "$skip_latest" != true || "$skip_appcast" != true ]]; then
+        die "预发布标签（${tag}）默认禁止更新生产 appcast.xml / latest.json，请同时传入 --skip-latest --skip-appcast（如确需覆盖请显式传入 --allow-prerelease-pointers）。"
+    fi
+fi
 
 [[ -n "$dmg_path" && -f "$dmg_path" ]] || die "未找到 DMG 安装包：${dmg_path:-<empty>}"
 dmg_filename="$(basename "$dmg_path")"
@@ -267,10 +297,11 @@ else
     printf '%s  %s\n' "$dmg_sha256" "$dmg_filename" > "$upload_sha256_path"
 fi
 
-recorded_sha256=$(awk 'NR==1 {print tolower($1)}' "$upload_sha256_path")
-[[ "$recorded_sha256" =~ ^[0-9a-f]{64}$ ]] || die "SHA-256 校验文件首行格式无效：$upload_sha256_path"
-[[ "$recorded_sha256" == "$dmg_sha256" ]] \
-    || die "SHA-256 校验文件与 DMG 不一致：文件=${recorded_sha256}，实际=${dmg_sha256}"
+expected_sha256_line="${dmg_sha256}  ${dmg_filename}"
+recorded_line=$(tr -d '\r' < "$upload_sha256_path" | awk 'NR==1 {print; exit}')
+extra_non_empty=$(tr -d '\r' < "$upload_sha256_path" | awk 'NR>1 && NF>0 {print; exit}')
+[[ "$recorded_line" == "$expected_sha256_line" && -z "$extra_non_empty" ]] \
+    || die "SHA-256 校验文件格式或摘要无效（须为单行 '<小写64位hex>  <dmg文件名>'）：$upload_sha256_path"
 
 # 2. 计算对象键与公网地址。
 dmg_key="${slug}/${tag}/${dmg_filename}"
@@ -281,19 +312,22 @@ latest_key="${slug}/latest.json"
 encoded_dmg_key="$(encode_object_key "$dmg_key")"
 public_dmg_url="${public_base_url}/${encoded_dmg_key}"
 
-# 3. 生成 latest.json。
-latest_json_path="${work_dir}/latest.json"
-jq -n \
-    --arg app "$slug" \
-    --arg tag "$tag" \
-    --arg version "$version" \
-    --arg asset "$dmg_filename" \
-    --arg url "$public_dmg_url" \
-    --arg sha256 "$dmg_sha256" \
-    --argjson size "$dmg_size" \
-    --arg publishedAt "$published_at" \
-    '{app: $app, tag: $tag, version: $version, asset: $asset, url: $url, sha256: $sha256, size: $size, publishedAt: $publishedAt}' \
-    > "$latest_json_path"
+# 3. 仅在需要上传 latest.json 时生成，避免 --skip-latest 污染 staging-dir。
+latest_json_path=""
+if [[ "$skip_latest" == false ]]; then
+    latest_json_path="${work_dir}/latest.json"
+    jq -n \
+        --arg app "$slug" \
+        --arg tag "$tag" \
+        --arg version "$version" \
+        --arg asset "$dmg_filename" \
+        --arg url "$public_dmg_url" \
+        --arg sha256 "$dmg_sha256" \
+        --argjson size "$dmg_size" \
+        --arg publishedAt "$published_at" \
+        '{app: $app, tag: $tag, version: $version, asset: $asset, url: $url, sha256: $sha256, size: $size, publishedAt: $publishedAt}' \
+        > "$latest_json_path"
+fi
 
 # 4. 校验或改写 appcast.xml 的 enclosure url（优先自动检测已预签名的 appcast-r2.xml）。
 if [[ "$skip_appcast" == true ]]; then
@@ -317,6 +351,7 @@ if [[ -n "$appcast_path" && -f "$appcast_path" ]]; then
     command -v python3 >/dev/null 2>&1 || die "处理 appcast.xml 需要 python3。"
     upload_appcast_path="${work_dir}/appcast.xml"
     python3 - "$appcast_path" "$upload_appcast_path" "$public_dmg_url" "$version" "$dmg_filename" "$r2_only" <<'PY'
+import base64
 import posixpath
 import re
 import shutil
@@ -330,9 +365,11 @@ r2_only = r2_only_str == "true"
 SPARKLE_NS = "http://www.andymatuschak.org/xml-namespaces/sparkle"
 SPARKLE_SHORT_VERSION = f"{{{SPARKLE_NS}}}shortVersionString"
 SPARKLE_ED_SIG = f"{{{SPARKLE_NS}}}edSignature"
+GITHUB_DOMAINS = ("github.com", "githubusercontent.com", "github.io", "githubassets.com", "github.dev", "githubapp.com")
 
-with open(src_path, "r", encoding="utf-8") as fh:
-    original = fh.read()
+with open(src_path, "rb") as fh:
+    raw_bytes = fh.read()
+original = raw_bytes.decode("utf-8")
 
 orig_root = ET.fromstring(original)
 orig_items = orig_root.findall("./channel/item")
@@ -341,11 +378,44 @@ if not orig_items:
 
 def is_github_host(url: str) -> bool:
     host = (urllib.parse.urlsplit(url).hostname or "").lower().rstrip(".")
-    return (
-        host in ("github.com", "githubusercontent.com")
-        or host.endswith(".github.com")
-        or host.endswith(".githubusercontent.com")
-    )
+    return host in GITHUB_DOMAINS or any(host.endswith("." + d) for d in GITHUB_DOMAINS)
+
+def has_valid_sparkle_feed_signature(data: bytes) -> bool:
+    marker = b"<!-- sparkle-signatures:"
+    idx = data.rfind(marker)
+    if idx < 0:
+        return False
+    prefix = data[:idx]
+    try:
+        suffix = data[idx:].decode("utf-8")
+    except UnicodeDecodeError:
+        return False
+    end_idx = suffix.find("-->")
+    if end_idx < 0:
+        return False
+    if suffix[end_idx + 3 :].strip():
+        return False
+    sig_b64 = None
+    declared_len = None
+    for raw_line in suffix[:end_idx].splitlines():
+        line = raw_line.strip()
+        if line.startswith("edSignature:"):
+            if sig_b64 is not None:
+                return False
+            sig_b64 = line[len("edSignature:") :].strip()
+        elif line.startswith("length:"):
+            if declared_len is not None:
+                return False
+            val = line[len("length:") :].strip()
+            if not re.fullmatch(r"[0-9]+", val):
+                return False
+            declared_len = int(val)
+    if sig_b64 is None or declared_len != len(prefix):
+        return False
+    try:
+        return len(base64.b64decode(sig_b64, validate=True)) == 64
+    except Exception:
+        return False
 
 def item_enclosure_filename(item):
     enc = item.find("enclosure")
@@ -397,15 +467,27 @@ if target_enc is None:
     raise SystemExit("目标 <item> 中未找到 <enclosure>。")
 
 if r2_only:
-    for idx, item in enumerate(orig_items, 1):
-        enc = item.find("enclosure")
-        enc_url = enc.attrib.get("url", "") if enc is not None else ""
-        if is_github_host(enc_url):
-            raise SystemExit(f"R2-only 模式严禁 appcast.xml 第 {idx} 个 <item> 指向 GitHub URL：{enc_url}")
-    if not has_feed_signature(original, orig_root):
-        raise SystemExit("R2-only 模式要求 appcast.xml 已完成 Sparkle 全量 feed Ed25519 签名。")
-    if not target_enc.attrib.get(SPARKLE_ED_SIG):
-        raise SystemExit("R2-only 模式要求目标 <enclosure> 包含 sparkle:edSignature。")
+    for elem in orig_root.iter():
+        ename = local_name(elem.tag)
+        if ename == "enclosure":
+            enc_url = (elem.attrib.get("url") or "").strip()
+            if is_github_host(enc_url):
+                raise SystemExit(f"R2-only 模式严禁 appcast.xml 的 <enclosure url> 指向 GitHub：{enc_url}")
+        elif ename in ("link", "releaseNotesLink"):
+            link_url = (elem.text or "").strip()
+            if link_url and is_github_host(link_url):
+                raise SystemExit(f"R2-only 模式严禁 appcast.xml 的 <{ename}> 指向 GitHub：{link_url}")
+    if not has_valid_sparkle_feed_signature(raw_bytes):
+        raise SystemExit(
+            "R2-only 模式要求 appcast.xml 末尾包含合法的 Sparkle 全量 feed Ed25519 签名块（单一 64 字节 Base64 edSignature 且 length 精确等于正文字节数）。"
+        )
+    enc_sig = (target_enc.attrib.get(SPARKLE_ED_SIG) or "").strip()
+    try:
+        enc_sig_ok = bool(enc_sig) and len(base64.b64decode(enc_sig, validate=True)) == 64
+    except Exception:
+        enc_sig_ok = False
+    if not enc_sig_ok:
+        raise SystemExit("R2-only 模式要求目标 <enclosure> 包含合法 64 字节 Base64 sparkle:edSignature。")
     if target_enc.attrib.get("url") != new_url:
         raise SystemExit(
             f"R2-only 模式要求 appcast.xml enclosure URL 已指向目标 R2 地址（期望={new_url}，实际={target_enc.attrib.get('url')}）。"
@@ -703,13 +785,40 @@ check_pub_sha256() {
 }
 
 check_pub_appcast() {
-    python3 - "$1" "$public_dmg_url" <<'PY'
-import sys, xml.etree.ElementTree as ET
+    local expected_sha actual_sha
+    expected_sha=$(compute_sha256 "$upload_appcast_path")
+    actual_sha=$(compute_sha256 "$1")
+    [[ "$actual_sha" == "$expected_sha" ]] || return 1
+    python3 - "$1" "$public_dmg_url" "$r2_only" <<'PY'
+import base64, re, sys, xml.etree.ElementTree as ET
+path, expected_url, r2_only_str = sys.argv[1:4]
 NS = "http://www.andymatuschak.org/xml-namespaces/sparkle"
-root = ET.parse(sys.argv[1]).getroot()
+data = open(path, "rb").read()
+root = ET.fromstring(data.decode("utf-8"))
+if r2_only_str == "true":
+    marker = b"<!-- sparkle-signatures:"
+    idx = data.rfind(marker)
+    if idx < 0:
+        raise SystemExit(1)
+    suffix = data[idx:].decode("utf-8")
+    end_idx = suffix.find("-->")
+    if end_idx < 0 or suffix[end_idx + 3 :].strip():
+        raise SystemExit(1)
+    sig_b64 = decl_len = None
+    for line in (l.strip() for l in suffix[:end_idx].splitlines()):
+        if line.startswith("edSignature:"):
+            if sig_b64 is not None: raise SystemExit(1)
+            sig_b64 = line[len("edSignature:"):].strip()
+        elif line.startswith("length:"):
+            if decl_len is not None: raise SystemExit(1)
+            v = line[len("length:"):].strip()
+            if not re.fullmatch(r"[0-9]+", v): raise SystemExit(1)
+            decl_len = int(v)
+    if sig_b64 is None or decl_len != idx or len(base64.b64decode(sig_b64, validate=True)) != 64:
+        raise SystemExit(1)
 for item in root.findall("./channel/item"):
     enc = item.find("enclosure")
-    if enc is not None and enc.attrib.get("url") == sys.argv[2] and enc.attrib.get(f"{{{NS}}}edSignature"):
+    if enc is not None and enc.attrib.get("url") == expected_url and enc.attrib.get(f"{{{NS}}}edSignature"):
         raise SystemExit(0)
 raise SystemExit(1)
 PY

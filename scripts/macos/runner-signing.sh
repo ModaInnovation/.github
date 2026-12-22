@@ -24,4 +24,4 @@ else
     security find-certificate -c "$MODA_SIGNING_CERT_NAME" -p "$keychain" > "$certificate"
 fi
 sudo -n security add-trusted-cert -d -r trustRoot -p codeSign -k /Library/Keychains/System.keychain "$certificate"
-security find-identity -v -p codesigning "$keychain" | grep -F "$identity" >/dev/null
+security find-identity -v -p codesigning "$keychain" | grep -Fi "$identity" >/dev/null
