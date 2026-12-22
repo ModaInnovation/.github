@@ -2,7 +2,14 @@
 set -euo pipefail
 umask 077
 
-[[ "${RUNNER_ENVIRONMENT:-}" == github-hosted && "${RUNNER_OS:-}" == macOS ]] || exit 1
+# 本脚本会改系统钥匙串信任：只允许 GitHub 托管机，或自托管的一次性虚拟机，物理机一律拒绝。
+[[ "${RUNNER_OS:-}" == macOS ]] || exit 1
+if [[ "${RUNNER_ENVIRONMENT:-}" != github-hosted ]]; then
+    [[ "${RUNNER_ENVIRONMENT:-}" == self-hosted && "$(sysctl -n kern.hv_vmm_present)" == 1 ]] || {
+        echo "::error::自托管跑机必须是虚拟机，拒绝修改物理机的系统钥匙串。" >&2
+        exit 1
+    }
+fi
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 # shellcheck source=lib.sh

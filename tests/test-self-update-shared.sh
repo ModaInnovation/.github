@@ -564,6 +564,24 @@ printf '%s\n' "$(printf '%s' "$P12_SHA1" | tr '[:upper:]' '[:lower:]')" > "$P12_
 grep -q 'find-certificate' "$RUNNER_LOG" && fail "runner-signing.sh called find-certificate despite cert.pem"
 grep -q 'add-trusted-cert' "$RUNNER_LOG" || fail "runner-signing.sh did not trust cert.pem"
 
+# 自托管跑机：物理机拒绝，虚拟机放行
+cat > "$RUNNER_SHIMS/sysctl" <<'SHIM'
+#!/bin/bash
+printf '%s\n' "$MOCK_VMM"
+SHIM
+chmod +x "$RUNNER_SHIMS/sysctl"
+run_self_hosted() {
+    : > "$RUNNER_LOG"
+    (cd "$MH_REPO" && PATH="$RUNNER_SHIMS:$PATH" RUNNER_LOG="$RUNNER_LOG" MOCK_UPPER_SHA1="$P12_SHA1" MOCK_VMM="$1" \
+        RUNNER_ENVIRONMENT=self-hosted RUNNER_OS=macOS RUNNER_TEMP="$TMP_DIR/runner-tmp" \
+        MODA_INFO_PLIST="App/Info.plist" MODA_SIGNING_DIR="$P12_DIR/runner-ok" \
+        bash "$RUNNER_SCRIPT") >/dev/null 2>&1
+}
+run_self_hosted 0 && fail "runner-signing.sh ran on a physical self-hosted machine"
+[[ ! -s "$RUNNER_LOG" ]] || fail "runner-signing.sh touched the keychain on a physical machine"
+run_self_hosted 1 || fail "runner-signing.sh rejected a self-hosted VM"
+grep -q 'add-trusted-cert' "$RUNNER_LOG" || fail "runner-signing.sh did not trust the certificate in a VM"
+
 # Real codesign + --expected-cert-sha256 positive & negative + Sparkle.framework signature preserved
 while IFS= read -r kc_line; do
     [[ -n "$kc_line" ]] && ORIG_KEYCHAINS+=("$kc_line")
