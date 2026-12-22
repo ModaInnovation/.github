@@ -30,7 +30,9 @@ moda_load_config() {
     fi
 
     if [[ -z "${MODA_EXECUTABLE_NAME:-}" ]]; then
-        MODA_EXECUTABLE_NAME=$(plutil -extract CFBundleExecutable raw "$plist" 2>/dev/null || printf '%s' "$MODA_APP_NAME")
+        if ! MODA_EXECUTABLE_NAME=$(plutil -extract CFBundleExecutable raw "$plist" 2>/dev/null); then
+            MODA_EXECUTABLE_NAME="$MODA_APP_NAME"
+        fi
     fi
     if [[ ! "$MODA_EXECUTABLE_NAME" =~ ^[A-Za-z0-9]([A-Za-z0-9._-]| [A-Za-z0-9._-])*$ || "$MODA_EXECUTABLE_NAME" == *".."* ]]; then
         echo "无效的可执行文件名称：$MODA_EXECUTABLE_NAME" >&2
