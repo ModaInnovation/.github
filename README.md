@@ -17,7 +17,7 @@ scripts/macos/
   compile.sh                     # Apple Silicon Release 编译（swiftc / swiftpm / 自定义脚本）
   setup-signing.sh               # 创建本地 / CI 临时自签名钥匙串与身份
   prepare-signing.sh             # CI 正式发布密钥还原至 $RUNNER_TEMP/moda-signing 与证书 SHA-256 指纹锁定
-  runner-signing.sh              # 在 GitHub-hosted macOS runner 配置临时代码签名信任
+  runner-signing.sh              # 在 GitHub-hosted runner 或自托管一次性虚拟机中配置临时代码签名信任（物理机拒绝执行）
   build.sh                       # 组装未签名 .app（--unsigned），或在本地/演练模式下继续调用签名打包
   unpack-unsigned-app.sh         # 校验未签名应用归档 SHA-256 并防路径穿越/越界链接安全解包
   sign-and-package.sh            # 可信签名与 DMG 打包（嵌入 Sparkle、代码签名、DMG 制作，不执行调用方脚本）
