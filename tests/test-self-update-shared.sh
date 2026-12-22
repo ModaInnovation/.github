@@ -12,8 +12,13 @@ UPLOAD_SCRIPT="$ROOT_DIR/scripts/macos/upload-r2-release.sh"
 
 TMP_DIR=$(mktemp -d)
 TEMP_KEYCHAINS=()
+ORIG_KEYCHAINS=()
+KEYCHAINS_MODIFIED=false
 cleanup() {
     if [[ -n "${MOCK_PID:-}" ]]; then kill "$MOCK_PID" 2>/dev/null || true; wait "$MOCK_PID" 2>/dev/null || true; fi
+    if [[ "$KEYCHAINS_MODIFIED" == true && ${#ORIG_KEYCHAINS[@]} -gt 0 ]]; then
+        security list-keychains -d user -s "${ORIG_KEYCHAINS[@]}" >/dev/null 2>&1 || true
+    fi
     for kc in ${TEMP_KEYCHAINS[@]+"${TEMP_KEYCHAINS[@]}"}; do
         security delete-keychain "$kc" >/dev/null 2>&1 || true
     done
@@ -503,10 +508,10 @@ P12_DIR="$TMP_DIR/p12-test"
 mkdir -p "$P12_DIR"
 make_cert_p12() {
     local prefix=$1 cn=$2
-    openssl req -new -x509 -newkey rsa:2048 -nodes -sha256 -days 1 -subj "/CN=${cn}" \
+    /usr/bin/openssl req -new -x509 -newkey rsa:2048 -nodes -sha256 -days 1 -subj "/CN=${cn}" \
         -addext 'basicConstraints=critical,CA:FALSE' -addext 'keyUsage=critical,digitalSignature' \
         -addext 'extendedKeyUsage=critical,codeSigning' -keyout "${prefix}.key" -out "${prefix}.crt" 2>/dev/null
-    openssl pkcs12 -export -name "$cn" -in "${prefix}.crt" -inkey "${prefix}.key" -out "${prefix}.p12" -passout pass:testpass 2>/dev/null
+    /usr/bin/openssl pkcs12 -export -name "$cn" -in "${prefix}.crt" -inkey "${prefix}.key" -out "${prefix}.p12" -passout pass:testpass 2>/dev/null
 }
 make_cert_p12 "$P12_DIR/app" "Moda Hub Test Signing"
 make_cert_p12 "$P12_DIR/fw" "Sparkle Mock Signing"
@@ -560,12 +565,18 @@ grep -q 'find-certificate' "$RUNNER_LOG" && fail "runner-signing.sh called find-
 grep -q 'add-trusted-cert' "$RUNNER_LOG" || fail "runner-signing.sh did not trust cert.pem"
 
 # Real codesign + --expected-cert-sha256 positive & negative + Sparkle.framework signature preserved
+while IFS= read -r kc_line; do
+    [[ -n "$kc_line" ]] && ORIG_KEYCHAINS+=("$kc_line")
+done < <(security list-keychains -d user | sed -E 's/^[[:space:]]*"//; s/"[[:space:]]*$//')
+
 FW_KC="$P12_DIR/fw.keychain-db"
 TEMP_KEYCHAINS+=("$FW_KC")
 security create-keychain -p "fwpass" "$FW_KC"
 security unlock-keychain -p "fwpass" "$FW_KC"
-security import "$P12_DIR/fw.p12" -P "testpass" -T /usr/bin/codesign -T /usr/bin/security -t cert -f pkcs12 -k "$FW_KC" >/dev/null
+security import "$P12_DIR/fw.p12" -P "testpass" -T /usr/bin/codesign -T /usr/bin/security -f pkcs12 -k "$FW_KC" >/dev/null
 security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "fwpass" "$FW_KC" >/dev/null
+KEYCHAINS_MODIFIED=true
+security list-keychains -d user -s "$APP_KC" "$FW_KC" ${ORIG_KEYCHAINS[@]+"${ORIG_KEYCHAINS[@]}"}
 
 REAL_SPARKLE="$TMP_DIR/real-sparkle"
 mkdir -p "$REAL_SPARKLE/Sparkle.framework/Versions/A/Resources"
@@ -584,7 +595,7 @@ ln -s A "$REAL_SPARKLE/Sparkle.framework/Versions/Current"
 ln -s Versions/Current/Sparkle "$REAL_SPARKLE/Sparkle.framework/Sparkle"
 ln -s Versions/Current/Resources "$REAL_SPARKLE/Sparkle.framework/Resources"
 printf 'REAL_SPARKLE_LICENSE\n' > "$REAL_SPARKLE/LICENSE"
-codesign --force --timestamp=none --keychain "$FW_KC" --sign "$FW_SHA1" "$REAL_SPARKLE/Sparkle.framework" >/dev/null 2>&1
+codesign --force --timestamp=none --keychain "$FW_KC" --sign "$FW_SHA1" "$REAL_SPARKLE/Sparkle.framework" >/dev/null
 
 REAL_OUT="$TMP_DIR/real-signed-out"
 security unlock-keychain -p "$(cat "$P12_DIR/ok/unlock")" "$APP_KC"
