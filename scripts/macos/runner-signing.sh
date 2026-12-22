@@ -18,6 +18,10 @@ identity=$(<"$MODA_SIGNING_DIR/identity.sha1")
 # 仅在一次性跑机中配置自签证书的代码签名信任。
 security list-keychains -d user -s "$keychain" "$HOME/Library/Keychains/login.keychain-db"
 security unlock-keychain -p "$(<"$MODA_SIGNING_DIR/unlock")" "$keychain"
-security find-certificate -c "$MODA_SIGNING_CERT_NAME" -p "$keychain" > "$certificate"
+if [[ -s "$MODA_SIGNING_DIR/cert.pem" ]]; then
+    cp "$MODA_SIGNING_DIR/cert.pem" "$certificate"
+else
+    security find-certificate -c "$MODA_SIGNING_CERT_NAME" -p "$keychain" > "$certificate"
+fi
 sudo -n security add-trusted-cert -d -r trustRoot -p codeSign -k /Library/Keychains/System.keychain "$certificate"
 security find-identity -v -p codesigning "$keychain" | grep -F "$identity" >/dev/null

@@ -25,7 +25,8 @@ scripts/macos/
   release-version.sh             # 标签校验、旧 appcast 验签、Sparkle 构建号防倒退
   appcast.sh                     # 挂载 DMG 校验、Ed25519 公私钥配对校验、生成并签发 appcast.xml 与 appcast-r2.xml
   publish.sh                     # Draft 发布、资产上传与 SHA-256 核对、转正 Latest
-  upload-r2-release.sh           # 按统一 R2 契约原子同步 DMG、.sha256、appcast.xml 与 latest.json
+  upload-r2-release.sh           # 按统一 R2 契约原子同步 DMG、.sha256、appcast.xml 与 latest.json（支持 --r2-only 与公网校验）
+  verify-self-update-gate.sh     # 自更新门禁（PR / Release 模式：Sparkle 键、Ed25519 公私钥配对与远端版本递增 fail-closed 校验）
   test-release.sh                # 发布演练：Info.plist / .strings 语法检查 / 签名 / 负面用例 / 构建号防倒退
   verify-distribution.sh         # 公开下载验包（Sparkle feed 与 DMG 真 Ed25519 验签 + SHA-256 + 官网直链）
   local-release.sh               # 本机签名发布模式一键串联脚本
@@ -166,3 +167,18 @@ jobs:
 - `extra_download_urls`：可选官网直链下载 URL 列表（支持 302 跳转至 `dl.modainnovation.com` 或 GitHub Releases）。
 - `r2_public_base_url` / `r2_app_slug`：可选 R2 公网基址与 slug 覆盖。
 - `runs_on`。
+
+## 私有仓（如 `modahub`）R2-only 自更新直连复用接口
+
+私有仓库通过固定 40 位 SHA 稀疏检出本仓库 `scripts/macos`（`sparse-checkout: scripts/macos`）后，直接按以下接口复用共享自更新基建（不向公网 `appcast.xml` 或 `Info.plist` 暴露任何私有 GitHub Release URL）：
+
+1. **PR CI 门禁**：
+   `bash _moda-infra/scripts/macos/verify-self-update-gate.sh --mode pr --r2-only --plist App/Info.plist --expected-feed-url https://dl.modainnovation.com/modahub/appcast.xml`
+2. **Release 前置门禁**（校验公私钥派生一致 + 远端 R2 `appcast.xml` 版本递增，仅 404 且显式 `--allow-initial-release` 放行）：
+   `SPARKLE_PRIVATE_KEY=... bash _moda-infra/scripts/macos/verify-self-update-gate.sh --mode release --r2-only --plist App/Info.plist --expected-tag "$TAG"`
+3. **签名与 DMG 打包**（`prepare-signing.sh` 支持 `.p12` 证书与 `SIGNING_CERT_SHA256` 指纹锁定；`sign-and-package.sh` 支持 `--pin-leaf-sha1` 显式 `-r` Designated Requirement、保留 `Sparkle.framework` 官方签名不重签、`--dmg-name` 与 `--write-sha256`）：
+   `MODA_INFO_PLIST=App/Info.plist bash _moda-infra/scripts/macos/sign-and-package.sh --unsigned-app "$UNSIGNED_APP" --refresh-info-plist --pin-leaf-sha1 "$SHA1" --keychain "$KEYCHAIN" --dmg-name "Moda-Hub-${TAG}-macos-arm64.dmg" --write-sha256`
+4. **R2-only appcast 签发与校验**：
+   `MODA_INFO_PLIST=App/Info.plist MODA_R2_APP_SLUG=modahub bash _moda-infra/scripts/macos/appcast.sh --r2-only --dmg "$DMG" --tag "$TAG" --key "$KEY"`
+5. **R2 原子上传与公网校验**（严格按 DMG -> `.sha256` -> `appcast.xml` -> `latest.json` 顺序上传并在每个边界校验公网 HTTP 200 与内容可读）：
+   `bash _moda-infra/scripts/macos/upload-r2-release.sh --r2-only --no-overwrite-immutable --slug modahub --tag "$TAG" --dmg "$DMG" --appcast "$APPCAST"`

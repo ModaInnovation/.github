@@ -43,6 +43,12 @@ usage() {
   --staging-dir <dir>       可选：保留生成/改写后的元数据文件目录
   --proxy-url <url>         可选：R2 上传代理基址（默认: $MODA_R2_UPLOAD_PROXY_URL 或 https://notify.modainnovation.com/internal/r2）
   --api-base-url <url>      可选：Cloudflare API 基址（直传模式，默认: https://api.cloudflare.com/client/v4）
+  --r2-only                 R2-only / 私有仓模式：强校验预签名 R2 appcast（禁 GitHub URL）并默认开启公网校验
+  --verify-public           上传后校验公网 HTTP 200 与内容可读（DMG/.sha256 在指针前校验，随后校验 appcast 与 latest.json）
+  --no-verify-public        关闭 --r2-only 默认开启的公网校验
+  --no-overwrite-immutable  上传前校验不可变 DMG/.sha256 公网返回 HTTP 404，拒绝覆盖已发布版本
+  --skip-appcast            跳过上传 appcast.xml（如预发布版本）
+  --skip-latest             跳过上传 latest.json（如预发布版本）
   --dry-run                 仅校验输入、生成元数据并打印上传计划，不实际上传
   -h, --help                显示帮助
 EOF
@@ -111,6 +117,13 @@ appcast_explicit=false
 published_at="${R2_PUBLISHED_AT:-}"
 staging_dir=""
 dry_run=false
+r2_only=false
+verify_public=""
+no_overwrite_immutable=false
+skip_appcast=false
+skip_latest=false
+verify_attempts="${R2_VERIFY_ATTEMPTS:-5}"
+verify_delay="${R2_VERIFY_DELAY_SECONDS:-2}"
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -125,11 +138,27 @@ while [[ $# -gt 0 ]]; do
         --staging-dir) staging_dir=${2:?缺少 --staging-dir 参数}; shift 2 ;;
         --proxy-url) proxy_url=${2:?缺少 --proxy-url 参数}; shift 2 ;;
         --api-base-url) api_base_url=${2:?缺少 --api-base-url 参数}; shift 2 ;;
+        --r2-only) r2_only=true; shift ;;
+        --verify-public) verify_public=true; shift ;;
+        --no-verify-public) verify_public=false; shift ;;
+        --no-overwrite-immutable) no_overwrite_immutable=true; shift ;;
+        --skip-appcast) skip_appcast=true; shift ;;
+        --skip-latest) skip_latest=true; shift ;;
         --dry-run) dry_run=true; shift ;;
         -h|--help) usage; exit 0 ;;
         *) die "未知参数：$1" ;;
     esac
 done
+
+if [[ -z "$verify_public" ]]; then
+    if [[ "$r2_only" == true ]]; then
+        verify_public=true
+    else
+        verify_public=false
+    fi
+fi
+[[ "$verify_attempts" =~ ^[1-9][0-9]*$ ]] || die "R2_VERIFY_ATTEMPTS 必须为正整数：$verify_attempts"
+[[ "$verify_delay" =~ ^[0-9]+$ ]] || die "R2_VERIFY_DELAY_SECONDS 必须为非负整数：$verify_delay"
 
 public_base_url="${public_base_url%/}"
 api_base_url="${api_base_url%/}"
@@ -267,7 +296,9 @@ jq -n \
     > "$latest_json_path"
 
 # 4. 校验或改写 appcast.xml 的 enclosure url（优先自动检测已预签名的 appcast-r2.xml）。
-if [[ "$appcast_explicit" == true ]]; then
+if [[ "$skip_appcast" == true ]]; then
+    appcast_path=""
+elif [[ "$appcast_explicit" == true ]]; then
     [[ -f "$appcast_path" ]] || die "未找到指定的 appcast.xml：$appcast_path"
 elif [[ -z "$appcast_path" ]]; then
     if [[ -f "${dmg_dir}/appcast-r2.xml" ]]; then
@@ -277,11 +308,15 @@ elif [[ -z "$appcast_path" ]]; then
     fi
 fi
 
+if [[ "$r2_only" == true && "$skip_appcast" == false && ( -z "$appcast_path" || ! -f "$appcast_path" ) ]]; then
+    die "R2-only 模式必须提供已签名的 appcast.xml（可通过 --appcast 传入，或用 --skip-appcast 显式跳过）。"
+fi
+
 upload_appcast_path=""
 if [[ -n "$appcast_path" && -f "$appcast_path" ]]; then
     command -v python3 >/dev/null 2>&1 || die "处理 appcast.xml 需要 python3。"
     upload_appcast_path="${work_dir}/appcast.xml"
-    python3 - "$appcast_path" "$upload_appcast_path" "$public_dmg_url" "$version" "$dmg_filename" <<'PY'
+    python3 - "$appcast_path" "$upload_appcast_path" "$public_dmg_url" "$version" "$dmg_filename" "$r2_only" <<'PY'
 import posixpath
 import re
 import shutil
@@ -290,7 +325,8 @@ import urllib.parse
 import xml.etree.ElementTree as ET
 from xml.sax.saxutils import quoteattr
 
-src_path, dst_path, new_url, target_version, dmg_filename = sys.argv[1:6]
+src_path, dst_path, new_url, target_version, dmg_filename, r2_only_str = sys.argv[1:7]
+r2_only = r2_only_str == "true"
 SPARKLE_NS = "http://www.andymatuschak.org/xml-namespaces/sparkle"
 SPARKLE_SHORT_VERSION = f"{{{SPARKLE_NS}}}shortVersionString"
 SPARKLE_ED_SIG = f"{{{SPARKLE_NS}}}edSignature"
@@ -302,6 +338,14 @@ orig_root = ET.fromstring(original)
 orig_items = orig_root.findall("./channel/item")
 if not orig_items:
     raise SystemExit("appcast.xml 中未找到任何 <item>。")
+
+def is_github_host(url: str) -> bool:
+    host = (urllib.parse.urlsplit(url).hostname or "").lower().rstrip(".")
+    return (
+        host in ("github.com", "githubusercontent.com")
+        or host.endswith(".github.com")
+        or host.endswith(".githubusercontent.com")
+    )
 
 def item_enclosure_filename(item):
     enc = item.find("enclosure")
@@ -351,6 +395,21 @@ if target_idx is None:
 target_enc = orig_items[target_idx].find("enclosure")
 if target_enc is None:
     raise SystemExit("目标 <item> 中未找到 <enclosure>。")
+
+if r2_only:
+    for idx, item in enumerate(orig_items, 1):
+        enc = item.find("enclosure")
+        enc_url = enc.attrib.get("url", "") if enc is not None else ""
+        if is_github_host(enc_url):
+            raise SystemExit(f"R2-only 模式严禁 appcast.xml 第 {idx} 个 <item> 指向 GitHub URL：{enc_url}")
+    if not has_feed_signature(original, orig_root):
+        raise SystemExit("R2-only 模式要求 appcast.xml 已完成 Sparkle 全量 feed Ed25519 签名。")
+    if not target_enc.attrib.get(SPARKLE_ED_SIG):
+        raise SystemExit("R2-only 模式要求目标 <enclosure> 包含 sparkle:edSignature。")
+    if target_enc.attrib.get("url") != new_url:
+        raise SystemExit(
+            f"R2-only 模式要求 appcast.xml enclosure URL 已指向目标 R2 地址（期望={new_url}，实际={target_enc.attrib.get('url')}）。"
+        )
 
 # 已指向目标 R2 URL 时原样按字节复制，确保全量 feed Ed25519 签名绝不被破坏。
 if target_enc.attrib.get("url") == new_url:
@@ -430,14 +489,21 @@ print_plan() {
 }
 
 if [[ "$dry_run" == true ]]; then
-    print_plan 1 "$dmg_key" "$dmg_path" "application/x-apple-diskimage" "$IMMUTABLE_CACHE_CONTROL"
-    print_plan 2 "$sha256_key" "$upload_sha256_path" "text/plain; charset=utf-8" "$IMMUTABLE_CACHE_CONTROL"
+    step=1
+    print_plan "$step" "$dmg_key" "$dmg_path" "application/x-apple-diskimage" "$IMMUTABLE_CACHE_CONTROL"
+    step=$((step + 1))
+    print_plan "$step" "$sha256_key" "$upload_sha256_path" "text/plain; charset=utf-8" "$IMMUTABLE_CACHE_CONTROL"
+    step=$((step + 1))
     if [[ -n "$upload_appcast_path" ]]; then
-        print_plan 3 "$appcast_key" "$upload_appcast_path" "application/xml; charset=utf-8" "$POINTER_CACHE_CONTROL"
-        print_plan 4 "$latest_key" "$latest_json_path" "application/json; charset=utf-8" "$POINTER_CACHE_CONTROL"
+        print_plan "$step" "$appcast_key" "$upload_appcast_path" "application/xml; charset=utf-8" "$POINTER_CACHE_CONTROL"
+        step=$((step + 1))
     else
-        echo "[dry-run] 跳过 appcast.xml（未提供或未检测到 appcast.xml）"
-        print_plan 3 "$latest_key" "$latest_json_path" "application/json; charset=utf-8" "$POINTER_CACHE_CONTROL"
+        echo "[dry-run] 跳过 appcast.xml（未提供或已显式跳过）"
+    fi
+    if [[ "$skip_latest" == true ]]; then
+        echo "[dry-run] 跳过 latest.json（--skip-latest）"
+    else
+        print_plan "$step" "$latest_key" "$latest_json_path" "application/json; charset=utf-8" "$POINTER_CACHE_CONTROL"
     fi
     exit 0
 fi
@@ -567,15 +633,122 @@ r2_put_object() {
     echo "已上传 R2：${key} (${expected_size} bytes, HTTP ${http_code}${etag:+, ETag=${etag}})"
 }
 
+verify_base_url="$public_base_url"
+if [[ -n "${MODA_R2_TEST_PUBLIC_BASE_URL:-}" ]]; then
+    test_pub="${MODA_R2_TEST_PUBLIC_BASE_URL%/}"
+    if is_loopback_test_enabled && is_proxy_loopback_url "$test_pub"; then
+        verify_base_url="$test_pub"
+    else
+        die "无效的 MODA_R2_TEST_PUBLIC_BASE_URL（仅限测试回环且需开启 MODA_R2_TEST_ALLOW_LOOPBACK_API=1）。"
+    fi
+fi
+
+public_curl_proto_args=()
+if [[ "$verify_base_url" == https://* ]]; then
+    public_curl_proto_args=(--proto '=https' --proto-redir '=https')
+fi
+
+ensure_immutable_absent() {
+    local key=$1 encoded_key url status
+    encoded_key="$(encode_object_key "$key")"
+    url="${verify_base_url}/${encoded_key}"
+    status=$(curl -sS -I ${public_curl_proto_args[@]+"${public_curl_proto_args[@]}"} \
+        --connect-timeout 15 --max-time 30 \
+        -o /dev/null -w '%{http_code}' "$url") || die "检查不可变对象是否存在失败：${url}"
+    case "$status" in
+        404) return 0 ;;
+        200|206|304) die "拒绝覆盖已存在的不可变 R2 对象 ${key}（${url} 返回 HTTP ${status}）。" ;;
+        *) die "检查不可变 R2 对象 ${key} 时返回异常 HTTP ${status}（${url}）。" ;;
+    esac
+}
+
+verify_public_resource() {
+    local label=$1 method=$2 key=$3 check_fn=$4
+    local encoded_key url out_file attempt status last_reason="unknown"
+    encoded_key="$(encode_object_key "$key")"
+    url="${verify_base_url}/${encoded_key}"
+    out_file="$tmp_dir/pub-verify-${label}"
+    for ((attempt = 1; attempt <= verify_attempts; attempt++)); do
+        local curl_method_args=()
+        [[ "$method" == "HEAD" ]] && curl_method_args=(-I)
+        if status=$(curl -sS ${curl_method_args[@]+"${curl_method_args[@]}"} \
+            ${public_curl_proto_args[@]+"${public_curl_proto_args[@]}"} \
+            --connect-timeout 15 --max-time 30 \
+            -o "$out_file" -w '%{http_code}' "$url"); then
+            if [[ "$status" == "200" ]]; then
+                if "$check_fn" "$out_file"; then
+                    echo "公网校验通过（${label}）：${url} (HTTP 200)"
+                    return 0
+                fi
+                last_reason="内容校验不匹配"
+            else
+                last_reason="HTTP ${status}"
+            fi
+        else
+            last_reason="curl 请求失败"
+        fi
+        if (( attempt < verify_attempts && verify_delay > 0 )); then sleep "$verify_delay"; fi
+    done
+    die "公网校验 ${label} 失败（${url}，尝试 ${verify_attempts} 次）：${last_reason}"
+}
+
+check_pub_dmg() {
+    local cl
+    cl=$(awk 'tolower($1)=="content-length:" {gsub("\r", "", $2); val=$2} END {print val}' "$1")
+    [[ "$cl" == "$dmg_size" ]]
+}
+
+check_pub_sha256() {
+    [[ "$(tr -d '\r' < "$1" | awk 'NR==1 {print; exit}')" == "${dmg_sha256}  ${dmg_filename}" ]]
+}
+
+check_pub_appcast() {
+    python3 - "$1" "$public_dmg_url" <<'PY'
+import sys, xml.etree.ElementTree as ET
+NS = "http://www.andymatuschak.org/xml-namespaces/sparkle"
+root = ET.parse(sys.argv[1]).getroot()
+for item in root.findall("./channel/item"):
+    enc = item.find("enclosure")
+    if enc is not None and enc.attrib.get("url") == sys.argv[2] and enc.attrib.get(f"{{{NS}}}edSignature"):
+        raise SystemExit(0)
+raise SystemExit(1)
+PY
+}
+
+check_pub_latest() {
+    jq -e --arg app "$slug" --arg tag "$tag" --arg sha256 "$dmg_sha256" --arg url "$public_dmg_url" \
+        '.app == $app and .tag == $tag and .sha256 == $sha256 and .url == $url' "$1" >/dev/null 2>&1
+}
+
+if [[ "$no_overwrite_immutable" == true ]]; then
+    ensure_immutable_absent "$dmg_key"
+    ensure_immutable_absent "$sha256_key"
+fi
+
 # 严格原子顺序：先上传不可变版本化产物，再上传 appcast.xml，最后上传 latest.json，确保消费端读取 latest.json 时前序产物均已落盘。
 r2_put_object "$dmg_key" "$dmg_path" "application/x-apple-diskimage" "$IMMUTABLE_CACHE_CONTROL"
 r2_put_object "$sha256_key" "$upload_sha256_path" "text/plain; charset=utf-8" "$IMMUTABLE_CACHE_CONTROL"
 
-if [[ -n "$upload_appcast_path" ]]; then
-    r2_put_object "$appcast_key" "$upload_appcast_path" "application/xml; charset=utf-8" "$POINTER_CACHE_CONTROL"
-else
-    echo "跳过 appcast.xml（本次发版未生成或未指定）。"
+if [[ "$verify_public" == true ]]; then
+    verify_public_resource "dmg" "HEAD" "$dmg_key" check_pub_dmg
+    verify_public_resource "sha256" "GET" "$sha256_key" check_pub_sha256
 fi
 
-r2_put_object "$latest_key" "$latest_json_path" "application/json; charset=utf-8" "$POINTER_CACHE_CONTROL"
+if [[ -n "$upload_appcast_path" ]]; then
+    r2_put_object "$appcast_key" "$upload_appcast_path" "application/xml; charset=utf-8" "$POINTER_CACHE_CONTROL"
+    if [[ "$verify_public" == true ]]; then
+        verify_public_resource "appcast" "GET" "$appcast_key" check_pub_appcast
+    fi
+else
+    echo "跳过 appcast.xml（本次发版未生成或已跳过）。"
+fi
+
+if [[ "$skip_latest" == true ]]; then
+    echo "跳过 latest.json（--skip-latest）。"
+else
+    r2_put_object "$latest_key" "$latest_json_path" "application/json; charset=utf-8" "$POINTER_CACHE_CONTROL"
+    if [[ "$verify_public" == true ]]; then
+        verify_public_resource "latest" "GET" "$latest_key" check_pub_latest
+    fi
+fi
 echo "R2 发布同步完成：${public_dmg_url}"
