@@ -10,10 +10,17 @@ SPARKLE_CACHE_DIR="${MODA_SPARKLE_CACHE_DIR:-/opt/moda-cache/sparkle}"
 copy_verified_cache() {
     local cached=$1 dest=$2 expected_sha=$3 actual_sha tmp
     [[ -f "$cached" && ! -L "$cached" ]] || return 1
-    actual_sha=$(shasum -a 256 "$cached" | awk '{print tolower($1)}')
-    [[ "$actual_sha" == "$expected_sha" ]] || return 1
     tmp=$(mktemp "$(dirname "$dest")/.sparkle-cache.XXXXXX")
-    if ! cp "$cached" "$tmp" || ! mv "$tmp" "$dest"; then
+    if ! cp "$cached" "$tmp"; then
+        rm -f -- "$tmp"
+        return 1
+    fi
+    actual_sha=$(shasum -a 256 "$tmp" | awk '{print tolower($1)}')
+    if [[ "$actual_sha" != "$expected_sha" ]]; then
+        rm -f -- "$tmp"
+        return 1
+    fi
+    if ! mv "$tmp" "$dest"; then
         rm -f -- "$tmp"
         return 1
     fi
@@ -25,9 +32,17 @@ case "${1:-}" in
         printf '%s\n' "$SPARKLE_VERSION"
         exit 0
         ;;
+    --spm-sha256)
+        printf '%s\n' "$SPARKLE_ZIP_SHA256"
+        exit 0
+        ;;
     --spm)
         mkdir -p .build
         archive=".build/Sparkle-${SPARKLE_VERSION}.zip"
+        if [[ -L "$archive" ]]; then
+            echo "Sparkle 归档路径禁止为符号链接：$archive" >&2
+            exit 1
+        fi
         if [[ ! -f "$archive" ]]; then
             if ! copy_verified_cache "$SPARKLE_CACHE_DIR/Sparkle-${SPARKLE_VERSION}.zip" "$archive" "$SPARKLE_ZIP_SHA256" && \
                 ! copy_verified_cache "$SPARKLE_CACHE_DIR/Sparkle-for-Swift-Package-Manager.zip" "$archive" "$SPARKLE_ZIP_SHA256"; then
@@ -50,13 +65,17 @@ case "${1:-}" in
     "")
         ;;
     *)
-        echo "未知参数：$1（支持 --spm、--version 或无参数）" >&2
+        echo "未知参数：$1（支持 --spm、--spm-sha256、--version 或无参数）" >&2
         exit 1
         ;;
 esac
 
 mkdir -p .build
 archive=".build/Sparkle-${SPARKLE_VERSION}.tar.xz"
+if [[ -L "$archive" ]]; then
+    echo "Sparkle 归档路径禁止为符号链接：$archive" >&2
+    exit 1
+fi
 # 每次解压到独立目录，允许测试和打包同时运行。
 work=$(mktemp -d .build/sparkle.XXXXXX)
 trap 'rm -rf "$work"' EXIT

@@ -10,7 +10,7 @@ Moda Innovation 原生 macOS 应用（`modaBar`、`modaShot`、`modaTile`、`mod
 .github/workflows/
   ci.yml                         # 仓库自测：bash -n、shellcheck 与全部单元测试
   macos-ci.yml                   # CI：并行测试与编译、临时签名打包与发布演练、上传 main 产物
-  macos-release.yml              # Release：双 Job 权限隔离（无特权构建 -> 特权签名、DMG、Sparkle、GitHub Release 与 R2 发布）
+  macos-release.yml              # Release：三 Job 权限隔离（取消重复 CI、无特权构建 -> 特权签名、DMG、Sparkle、GitHub Release 与 R2 发布）
   macos-verify-distribution.yml  # 分发校验：校验 Sparkle appcast.xml（含 Ed25519 验签）、DMG 与官网直链下载
 scripts/macos/
   lib.sh                         # 从 Resources/Info.plist 与环境变量加载并校验应用配置
@@ -173,7 +173,7 @@ jobs:
 - `app_name`：可选应用名。
 - `extra_download_urls`：可选官网直链下载 URL 列表（支持 302 跳转至 `dl.modainnovation.com` 或 GitHub Releases）。
 - `r2_public_base_url` / `r2_app_slug`：可选 R2 公网基址与 slug 覆盖。
-- `runs_on`。
+- `runs_on`：Runner 标签（默认 `ubuntu-latest`）。
 
 ## 私有仓（如 `modahub`）R2-only 自更新直连复用接口
 

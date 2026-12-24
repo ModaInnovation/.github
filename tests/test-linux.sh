@@ -92,7 +92,30 @@ if (
 ) >/dev/null 2>&1; then
     fail "lib.sh plistlib fallback accepted invalid CFBundleIdentifier"
 fi
-pass "lib.sh moda_plist_get and moda_load_config work via Python plistlib without plutil"
+# Binary plist format check
+python3 - "$LIB_REPO/Resources/Info.plist" <<'PY'
+import plistlib, sys
+data = {
+    "CFBundleName": "modaBinary",
+    "CFBundleIdentifier": "com.modainnovation.modabinary",
+    "SURequireSignedFeed": True,
+    "DisabledFlag": False,
+}
+with open(sys.argv[1], "wb") as fh:
+    plistlib.dump(data, fh, fmt=plistlib.FMT_BINARY)
+PY
+(
+    cd "$LIB_REPO" || exit 1
+    PATH="$NO_APPLE_BIN"
+    # shellcheck source=lib.sh
+    source "$LIB_SCRIPT"
+    moda_load_config
+    [[ "$MODA_APP_NAME" == "modaBinary" ]]
+    [[ "$MODA_BUNDLE_ID" == "com.modainnovation.modabinary" ]]
+    [[ "$(moda_plist_get SURequireSignedFeed "$MODA_INFO_PLIST")" == "true" ]]
+    [[ "$(moda_plist_get DisabledFlag "$MODA_INFO_PLIST")" == "false" ]]
+) || fail "lib.sh plistlib fallback failed on binary plist"
+pass "lib.sh moda_plist_get and moda_load_config work via Python plistlib without plutil (XML and binary)"
 
 # --- 3. verify-distribution.sh cross-platform XML + DOCTYPE/ENTITY rejection + Ed25519 ---
 USE_OPENSSL_ED25519=false
@@ -211,6 +234,16 @@ open(sys.argv[2], "w", encoding="utf-8").write(raw)
 PY
 sign_feed_xml "$PRIV_KEY" "$DOCTYPE_UNSIGNED" "$DOCTYPE_SIGNED"
 
+DOCTYPE_LOWER_UNSIGNED="$TMP_DIR/doctype-lower-unsigned.xml"
+DOCTYPE_LOWER_SIGNED="$TMP_DIR/doctype-lower-signed.xml"
+python3 - "$R2_UNSIGNED" "$DOCTYPE_LOWER_UNSIGNED" <<'PY'
+import sys
+raw = open(sys.argv[1], encoding="utf-8").read()
+raw = raw.replace("<rss ", "<!doctype rss [<!element rss ANY>]>\n<rss ", 1)
+open(sys.argv[2], "w", encoding="utf-8").write(raw)
+PY
+sign_feed_xml "$PRIV_KEY" "$DOCTYPE_LOWER_UNSIGNED" "$DOCTYPE_LOWER_SIGNED"
+
 ENTITY_UNSIGNED="$TMP_DIR/entity-unsigned.xml"
 ENTITY_SIGNED="$TMP_DIR/entity-signed.xml"
 python3 - "$R2_UNSIGNED" "$ENTITY_UNSIGNED" <<'PY'
@@ -220,6 +253,16 @@ raw = raw.replace("<rss ", '<!ENTITY xxe "boom">\n<rss ', 1)
 open(sys.argv[2], "w", encoding="utf-8").write(raw)
 PY
 sign_feed_xml "$PRIV_KEY" "$ENTITY_UNSIGNED" "$ENTITY_SIGNED"
+
+ENTITY_LOWER_UNSIGNED="$TMP_DIR/entity-lower-unsigned.xml"
+ENTITY_LOWER_SIGNED="$TMP_DIR/entity-lower-signed.xml"
+python3 - "$R2_UNSIGNED" "$ENTITY_LOWER_UNSIGNED" <<'PY'
+import sys
+raw = open(sys.argv[1], encoding="utf-8").read()
+raw = raw.replace("<rss ", '<!entity xxe "boom">\n<rss ', 1)
+open(sys.argv[2], "w", encoding="utf-8").write(raw)
+PY
+sign_feed_xml "$PRIV_KEY" "$ENTITY_LOWER_UNSIGNED" "$ENTITY_LOWER_SIGNED"
 
 SHIMS="$TMP_DIR/shims"
 mkdir -p "$SHIMS"
@@ -265,13 +308,16 @@ chmod +x "$SHIMS/gh" "$SHIMS/curl"
 GH_REPO_DIR="$TMP_DIR/gh-repo"
 R2_REPO_DIR="$TMP_DIR/r2-repo"
 WRONG_REPO_DIR="$TMP_DIR/wrong-repo"
-mkdir -p "$GH_REPO_DIR/Resources" "$R2_REPO_DIR/Resources" "$WRONG_REPO_DIR/Resources"
+SHORT_KEY_REPO_DIR="$TMP_DIR/short-key-repo"
+mkdir -p "$GH_REPO_DIR/Resources" "$R2_REPO_DIR/Resources" "$WRONG_REPO_DIR/Resources" "$SHORT_KEY_REPO_DIR/Resources"
 write_plist "$GH_REPO_DIR/Resources/Info.plist" "modaBar" "com.modainnovation.modabar" \
     "https://github.com/ModaInnovation/modabar/releases/latest/download/appcast.xml" "$PUB_KEY_B64"
 write_plist "$R2_REPO_DIR/Resources/Info.plist" "modaBar" "com.modainnovation.modabar" \
     "https://dl.modainnovation.com/modabar/appcast.xml" "$PUB_KEY_B64"
 write_plist "$WRONG_REPO_DIR/Resources/Info.plist" "modaBar" "com.modainnovation.modabar" \
     "https://dl.modainnovation.com/modabar/appcast.xml" "$ALT_PUB_KEY_B64"
+write_plist "$SHORT_KEY_REPO_DIR/Resources/Info.plist" "modaBar" "com.modainnovation.modabar" \
+    "https://dl.modainnovation.com/modabar/appcast.xml" "MTIzNDU2Nzg5MDEyMzQ1Ng=="
 
 run_verify() {
     local repo_dir=$1 gh_xml=$2 r2_xml=$3 redir=$4
@@ -295,11 +341,14 @@ pass "verify-distribution.sh passes GitHub and R2 verification without plutil/xm
 
 for case_spec in \
     "doctype:$R2_REPO_DIR:$GH_SIGNED:$DOCTYPE_SIGNED:https://dl.modainnovation.com/modabar/v0.17.1/modaBar-0.17.1-arm64.dmg" \
+    "doctype-lower:$R2_REPO_DIR:$GH_SIGNED:$DOCTYPE_LOWER_SIGNED:https://dl.modainnovation.com/modabar/v0.17.1/modaBar-0.17.1-arm64.dmg" \
     "entity:$R2_REPO_DIR:$GH_SIGNED:$ENTITY_SIGNED:https://dl.modainnovation.com/modabar/v0.17.1/modaBar-0.17.1-arm64.dmg" \
+    "entity-lower:$R2_REPO_DIR:$GH_SIGNED:$ENTITY_LOWER_SIGNED:https://dl.modainnovation.com/modabar/v0.17.1/modaBar-0.17.1-arm64.dmg" \
     "unsigned:$R2_REPO_DIR:$GH_SIGNED:$R2_UNSIGNED:https://dl.modainnovation.com/modabar/v0.17.1/modaBar-0.17.1-arm64.dmg" \
     "tampered:$R2_REPO_DIR:$GH_SIGNED:$TAMPERED:https://dl.modainnovation.com/modabar/v0.17.1/modaBar-0.17.1-arm64.dmg" \
     "trailing:$R2_REPO_DIR:$GH_SIGNED:$TRAILING:https://dl.modainnovation.com/modabar/v0.17.1/modaBar-0.17.1-arm64.dmg" \
     "wrong-key:$WRONG_REPO_DIR:$GH_SIGNED:$R2_SIGNED:https://dl.modainnovation.com/modabar/v0.17.1/modaBar-0.17.1-arm64.dmg" \
+    "short-key:$SHORT_KEY_REPO_DIR:$GH_SIGNED:$R2_SIGNED:https://dl.modainnovation.com/modabar/v0.17.1/modaBar-0.17.1-arm64.dmg" \
     "bad-dmg-sig:$R2_REPO_DIR:$GH_SIGNED:$BAD_DMG_SIG_SIGNED:https://dl.modainnovation.com/modabar/v0.17.1/modaBar-0.17.1-arm64.dmg" \
     "no-bundle:$R2_REPO_DIR:$GH_SIGNED:$NO_BUNDLE_SIGNED:https://dl.modainnovation.com/modabar/v0.17.1/modaBar-0.17.1-arm64.dmg" \
     "spoofed-redir:$R2_REPO_DIR:$GH_SIGNED:$R2_SIGNED:https://evil.example.com/modaBar-0.17.1-arm64.dmg"; do

@@ -358,18 +358,19 @@ jobs:
         run: |
           python3 - <<'PY'
           import base64
+          import os
           import plistlib
 
-          plist_path = "Resources/Info.plist"
+          plist_path = os.environ.get("MODA_INFO_PLIST") or "Resources/Info.plist"
           with open(plist_path, "rb") as fh:
               data = plistlib.load(fh)
           if not isinstance(data, dict):
               raise SystemExit(f"Info.plist 根节点必须为 dict：{plist_path}")
           pub_key = data.get("SUPublicEDKey")
-          if not isinstance(pub_key, str) or not pub_key.strip():
+          if not isinstance(pub_key, str) or not pub_key:
               raise SystemExit("Info.plist 缺少有效的 SUPublicEDKey。")
           try:
-              raw_key = base64.b64decode(pub_key.strip(), validate=True)
+              raw_key = base64.b64decode(pub_key, validate=True)
           except Exception as exc:
               raise SystemExit(f"SUPublicEDKey Base64 无效：{exc}")
           if len(raw_key) != 32:
@@ -559,7 +560,7 @@ jobs:
             echo "::warning::未配置 R2 上传凭据（MODA_R2_UPLOAD_TOKEN 或旧直传凭据），跳过 R2 同步上传。"
             exit 0
           fi
-          version=$(plutil -extract CFBundleShortVersionString raw Resources/Info.plist)
+          version=$(plutil -extract CFBundleShortVersionString raw "${MODA_INFO_PLIST:-Resources/Info.plist}")
           tag="v$version"
           dmg="$MODA_OUTPUT_DIR/${MODA_APP_NAME}-${version}-arm64.dmg"
           published_at=$(gh release view "$tag" --json publishedAt --jq '.publishedAt // empty' 2>/dev/null || true)

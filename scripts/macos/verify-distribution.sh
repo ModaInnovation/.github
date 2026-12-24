@@ -48,11 +48,7 @@ compute_sha256() {
 
 file_size_bytes() {
     local path=$1
-    if stat -f %z "$path" >/dev/null 2>&1; then
-        stat -f %z "$path"
-    else
-        stat -c %s "$path"
-    fi
+    python3 -c 'import os, sys; print(os.path.getsize(sys.argv[1]))' "$path"
 }
 
 parse_https_host() {

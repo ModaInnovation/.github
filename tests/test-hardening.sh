@@ -438,7 +438,7 @@ for wf in wf_files:
             target = m.group(1).strip("'\"")
             assert re.search(r"@[0-9a-f]{40}$", target), f"{wf}:{lineno} unpinned action: {target}"
 
-# 6b: macos-release.yml invariants (no product_index, 2 jobs, artifact output reuse, locked R2 API URL, RUNNER_TEMP signing)
+# 6b: macos-release.yml invariants (no product_index, 3 jobs, artifact output reuse, locked R2 API URL, RUNNER_TEMP signing)
 rel_text = open(os.path.join(root, ".github", "workflows", "macos-release.yml"), encoding="utf-8").read()
 for forbidden in ("product_index", "product-index", "product_id", "PRODUCT_INDEX", "update-product-index"):
     assert forbidden not in rel_text, f"macos-release.yml still contains {forbidden}"
@@ -455,8 +455,10 @@ assert "\n  cancel-duplicate-ci:\n" in rel_text and "\n  build:\n" in rel_text a
 assert rel_text.index("\n  cancel-duplicate-ci:\n") < rel_text.index("\n  build:\n")
 cancel_section = rel_text.split("\n  cancel-duplicate-ci:\n", 1)[1].split("\n  build:\n", 1)[0]
 assert "runs-on: ubuntu-latest" in cancel_section, "cancel-duplicate-ci must run on ubuntu-latest"
-assert "actions: write" in cancel_section, "cancel-duplicate-ci must request actions: write"
-assert "contents: write" not in cancel_section, "cancel-duplicate-ci must not request contents: write"
+m_perm = re.search(r"\n    permissions:\n((?:      [^\n]+\n)+)", cancel_section)
+assert m_perm, "cancel-duplicate-ci missing permissions block"
+perm_entries = [line.strip() for line in m_perm.group(1).splitlines() if line.strip() and not line.strip().startswith("#")]
+assert perm_entries == ["actions: write"], f"cancel-duplicate-ci must only have actions: write, got {perm_entries}"
 assert "secrets." not in cancel_section and "secrets[" not in cancel_section, "cancel-duplicate-ci must not access secrets"
 assert "\n    environment:" not in cancel_section, "cancel-duplicate-ci must not bind release_environment"
 assert "actions/checkout" not in cancel_section, "cancel-duplicate-ci must not check out repository code"
@@ -601,11 +603,24 @@ exit 99
 SHIM
 chmod +x "$SPK_TEST/shims/curl"
 
+[[ "$(bash "$SPK_TEST/sparkle.sh" --spm-sha256)" == "$FAKE_ZIP_SHA" ]] || fail "sparkle.sh --spm-sha256 mismatch"
 SPK_ZIP_OUT=$(cd "$SPK_TEST/repo" && PATH="$SPK_TEST/shims:$PATH" MODA_SPARKLE_CACHE_DIR="$SPK_TEST/cache" bash "$SPK_TEST/sparkle.sh" --spm)
 [[ "$SPK_ZIP_OUT" == "$SPK_TEST/repo/.build/Sparkle-2.11.0.zip" && -f "$SPK_ZIP_OUT" ]] || fail "sparkle.sh --spm cache hit failed"
 SPK_TAR_OUT=$(cd "$SPK_TEST/repo" && PATH="$SPK_TEST/shims:$PATH" MODA_SPARKLE_CACHE_DIR="$SPK_TEST/cache" bash "$SPK_TEST/sparkle.sh")
 [[ -f "$SPK_TAR_OUT/Sparkle.framework/Sparkle" ]] || fail "sparkle.sh tar.xz cache hit failed"
 rm -rf -- "$SPK_TAR_OUT" "$SPK_TEST/repo/.build"
+
+# Symlinked destination archives under .build/ must be rejected even if target is valid
+mkdir -p "$SPK_TEST/repo/.build"
+ln -s "$SPK_TEST/cache/Sparkle-2.11.0.zip" "$SPK_TEST/repo/.build/Sparkle-2.11.0.zip"
+if (cd "$SPK_TEST/repo" && PATH="$SPK_TEST/shims:$PATH" MODA_SPARKLE_CACHE_DIR="$SPK_TEST/cache" bash "$SPK_TEST/sparkle.sh" --spm) >/dev/null 2>&1; then
+    fail "sparkle.sh accepted symlinked destination zip archive"
+fi
+ln -s "$SPK_TEST/cache/Sparkle-2.11.0.tar.xz" "$SPK_TEST/repo/.build/Sparkle-2.11.0.tar.xz"
+if (cd "$SPK_TEST/repo" && PATH="$SPK_TEST/shims:$PATH" MODA_SPARKLE_CACHE_DIR="$SPK_TEST/cache" bash "$SPK_TEST/sparkle.sh") >/dev/null 2>&1; then
+    fail "sparkle.sh accepted symlinked destination tar.xz archive"
+fi
+rm -rf -- "$SPK_TEST/repo/.build"
 
 # Symlink in cache must be rejected (falls back to curl shim exit 99)
 mv "$SPK_TEST/cache/Sparkle-2.11.0.zip" "$SPK_TEST/cache/real.zip"
@@ -638,6 +653,7 @@ cat > "$CIP_SCRIPTS/sparkle.sh" <<'SHIM'
 printf 'sparkle %s\n' "$*" >> "$CIP_LOG"
 case "${1:-}" in
     --version) printf '2.11.0\n' ;;
+    --spm-sha256) printf '%s' 'spm-zip' | shasum -a 256 | awk '{print tolower($1)}' ;;
     --spm)
         mkdir -p .build
         printf 'spm-zip' > .build/Sparkle-2.11.0.zip
@@ -648,11 +664,12 @@ esac
 SHIM
 cat > "$CIP_SCRIPTS/compile.sh" <<'SHIM'
 #!/bin/bash
-printf 'compile cache=%s global=%s exists=%s sparkle_arg=%s\n' \
+printf 'compile cache=%s global=%s exists=%s is_link=%s sparkle_arg=%s\n' \
     "${MODA_SWIFTPM_CACHE_PATH:-}" "${MODA_SWIFTPM_GLOBAL_CACHE:-}" \
     "$([[ -f "${MODA_SWIFTPM_CACHE_PATH:-}/marker.txt" ]] && echo yes || echo no)" \
+    "$([[ -L "${MODA_SWIFTPM_CACHE_PATH:-}" ]] && echo yes || echo no)" \
     "${1:-<empty>}" >> "$CIP_LOG"
-if [[ -z "${MODA_SWIFTPM_CACHE_PATH:-}" || "$MODA_SWIFTPM_CACHE_PATH" == "${MODA_SWIFTPM_GLOBAL_CACHE:-}" ]]; then
+if [[ -z "${MODA_SWIFTPM_CACHE_PATH:-}" || -L "${MODA_SWIFTPM_CACHE_PATH:-}" || "$MODA_SWIFTPM_CACHE_PATH" == "${MODA_SWIFTPM_GLOBAL_CACHE:-}" ]]; then
     exit 41
 fi
 if [[ -n "${MODA_SPARKLE_ARCHIVE:-}" ]]; then
@@ -669,6 +686,8 @@ exit 0
 SHIM
 chmod +x "$CIP_SCRIPTS/sparkle.sh" "$CIP_SCRIPTS/compile.sh" "$CIP_SHIMS/swift"
 
+CIP_SPARKLE_ART="$CIP_GLOBAL_CACHE/artifacts/https___github_com_sparkle_project_Sparkle_releases_download_2_11_0_Sparkle_for_Swift_Package_Manager_zip"
+CIP_EXPECTED_ZIP_SHA=$(printf '%s' 'spm-zip' | shasum -a 256 | awk '{print tolower($1)}')
 : > "$CIP_LOG"
 TEST_LOG_CMD="printf 'test-run\n' >> '$CIP_LOG'"
 (
@@ -682,8 +701,10 @@ TEST_LOG_CMD="printf 'test-run\n' >> '$CIP_LOG'"
     MODA_TEST_COMMAND="$TEST_LOG_CMD" \
     bash "$CIP_SCRIPTS/ci-prepare.sh"
 )
-[[ -f "$CIP_GLOBAL_CACHE/artifacts/https___github_com_sparkle_project_Sparkle_releases_download_2_11_0_Sparkle_for_Swift_Package_Manager_zip" ]] \
+[[ -f "$CIP_SPARKLE_ART" && ! -L "$CIP_SPARKLE_ART" ]] \
     || fail "ci-prepare.sh did not seed SwiftPM Sparkle artifact cache"
+[[ "$(shasum -a 256 "$CIP_SPARKLE_ART" | awk '{print tolower($1)}')" == "$CIP_EXPECTED_ZIP_SHA" ]] \
+    || fail "ci-prepare.sh seeded artifact SHA mismatch"
 python3 - "$CIP_LOG" <<'PY'
 import sys
 lines = [l.strip() for l in open(sys.argv[1]) if l.strip()]
@@ -692,8 +713,59 @@ build_idx = next(i for i, l in enumerate(lines) if l.startswith("swift build --b
 test_idx = next(i for i, l in enumerate(lines) if l == "test-run")
 comp_idx = next(i for i, l in enumerate(lines) if l.startswith("compile "))
 assert build_idx < test_idx and build_idx < comp_idx, lines
-assert "exists=yes sparkle_arg=<empty>" in lines[comp_idx], lines[comp_idx]
+assert "exists=yes is_link=no sparkle_arg=<empty>" in lines[comp_idx], lines[comp_idx]
 PY
+
+# Corrupted and symlinked Sparkle artifact in cache must be re-seeded cleanly
+printf 'corrupted-zip' > "$CIP_SPARKLE_ART"
+(
+    cd "$CIP_REPO" && PATH="$CIP_SHIMS:$PATH" CIP_LOG="$CIP_LOG" RUNNER_TEMP="$CIP_TEST/runner-temp" \
+    MODA_BUILD_MODE="swiftpm" MODA_PREBUILT="$CIP_REPO/.build/bin/DemoApp" \
+    MODA_SWIFTPM_GLOBAL_CACHE="$CIP_GLOBAL_CACHE" MODA_TEST_COMMAND="exit 0" \
+    bash "$CIP_SCRIPTS/ci-prepare.sh"
+)
+[[ "$(shasum -a 256 "$CIP_SPARKLE_ART" | awk '{print tolower($1)}')" == "$CIP_EXPECTED_ZIP_SHA" ]] \
+    || fail "ci-prepare.sh failed to re-seed corrupted Sparkle artifact"
+
+rm -f -- "$CIP_SPARKLE_ART"
+printf 'evil-target' > "$CIP_TEST/evil-spm.zip"
+ln -s "$CIP_TEST/evil-spm.zip" "$CIP_SPARKLE_ART"
+(
+    cd "$CIP_REPO" && PATH="$CIP_SHIMS:$PATH" CIP_LOG="$CIP_LOG" RUNNER_TEMP="$CIP_TEST/runner-temp" \
+    MODA_BUILD_MODE="swiftpm" MODA_PREBUILT="$CIP_REPO/.build/bin/DemoApp" \
+    MODA_SWIFTPM_GLOBAL_CACHE="$CIP_GLOBAL_CACHE" MODA_TEST_COMMAND="exit 0" \
+    bash "$CIP_SCRIPTS/ci-prepare.sh"
+)
+[[ -f "$CIP_SPARKLE_ART" && ! -L "$CIP_SPARKLE_ART" ]] \
+    || fail "ci-prepare.sh did not replace symlinked Sparkle artifact"
+[[ "$(shasum -a 256 "$CIP_SPARKLE_ART" | awk '{print tolower($1)}')" == "$CIP_EXPECTED_ZIP_SHA" ]] \
+    || fail "ci-prepare.sh replaced symlinked Sparkle artifact with wrong content"
+
+# Symlinked global artifacts directory must fail closed
+CIP_SYM_ART_CACHE="$CIP_TEST/sym-art-cache"
+mkdir -p "$CIP_SYM_ART_CACHE" "$CIP_TEST/real-artifacts"
+ln -s "$CIP_TEST/real-artifacts" "$CIP_SYM_ART_CACHE/artifacts"
+if (
+    cd "$CIP_REPO" && PATH="$CIP_SHIMS:$PATH" CIP_LOG="$CIP_LOG" RUNNER_TEMP="$CIP_TEST/runner-temp" \
+    MODA_BUILD_MODE="swiftpm" MODA_PREBUILT="$CIP_REPO/.build/bin/DemoApp" \
+    MODA_SWIFTPM_GLOBAL_CACHE="$CIP_SYM_ART_CACHE" MODA_TEST_COMMAND="exit 0" \
+    bash "$CIP_SCRIPTS/ci-prepare.sh"
+) >/dev/null 2>&1; then
+    fail "ci-prepare.sh accepted symlinked artifacts directory"
+fi
+
+# Symlinked MODA_SWIFTPM_GLOBAL_CACHE must clone contents into a real non-symlink cache dir
+CIP_GLOBAL_LINK="$CIP_TEST/global-spm-cache-link"
+ln -s "$CIP_GLOBAL_CACHE" "$CIP_GLOBAL_LINK"
+: > "$CIP_LOG"
+(
+    cd "$CIP_REPO" && PATH="$CIP_SHIMS:$PATH" CIP_LOG="$CIP_LOG" RUNNER_TEMP="$CIP_TEST/runner-temp" \
+    MODA_BUILD_MODE="swiftpm" MODA_PREBUILT="$CIP_REPO/.build/bin/DemoApp" \
+    MODA_SWIFTPM_GLOBAL_CACHE="$CIP_GLOBAL_LINK" MODA_TEST_COMMAND="exit 0" \
+    bash "$CIP_SCRIPTS/ci-prepare.sh"
+)
+grep -q 'exists=yes is_link=no sparkle_arg=<empty>' "$CIP_LOG" \
+    || fail "ci-prepare.sh failed to dereference symlinked MODA_SWIFTPM_GLOBAL_CACHE"
 
 # Verify compile failure and test failure both propagate cleanly
 if (
@@ -722,14 +794,26 @@ printf 'actionsdata' > "$REUSE_DIR/with-intents/Metadata.appintents/extract.acti
 cp "$BUILD_REPO/fake-bin/DemoApp" "$REUSE_DIR/without-intents/DemoApp"
 (cd "$REUSE_DIR/with-intents" && zip -q -r "$REUSE_DIR/with-intents.zip" DemoApp Metadata.appintents)
 (cd "$REUSE_DIR/without-intents" && zip -q "$REUSE_DIR/without-intents.zip" DemoApp)
-python3 - "$REUSE_DIR/bad-symlink.zip" "$BUILD_REPO/fake-bin/DemoApp" <<'PY'
+python3 - "$REUSE_DIR/bad-symlink.zip" "$REUSE_DIR/dangling-top-symlink.zip" "$REUSE_DIR/bin-symlink.zip" "$BUILD_REPO/fake-bin/DemoApp" <<'PY'
 import sys, zipfile
-with zipfile.ZipFile(sys.argv[1], "w") as zf:
-    zf.write(sys.argv[2], "DemoApp")
+bad_nested, dangling_top, bin_sym, demo_bin = sys.argv[1:5]
+with zipfile.ZipFile(bad_nested, "w") as zf:
+    zf.write(demo_bin, "DemoApp")
     zi = zipfile.ZipInfo("Metadata.appintents/evil")
     zi.create_system = 3
     zi.external_attr = 0o120777 << 16
     zf.writestr(zi, "/etc/hosts")
+with zipfile.ZipFile(dangling_top, "w") as zf:
+    zf.write(demo_bin, "DemoApp")
+    zi = zipfile.ZipInfo("Metadata.appintents")
+    zi.create_system = 3
+    zi.external_attr = 0o120777 << 16
+    zf.writestr(zi, "/nonexistent/dangling-target")
+with zipfile.ZipFile(bin_sym, "w") as zf:
+    zi = zipfile.ZipInfo("DemoApp")
+    zi.create_system = 3
+    zi.external_attr = 0o120777 << 16
+    zf.writestr(zi, "/bin/sh")
 PY
 
 cat > "$REUSE_DIR/shims/gh" <<'SHIM'
@@ -771,9 +855,21 @@ run_reuse "$REUSE_DIR/without-intents.zip" "$REUSE_DIR/out-without" >/dev/null
 if run_reuse "$REUSE_DIR/bad-symlink.zip" "$REUSE_DIR/out-bad" >/dev/null 2>&1; then
     fail "ci-prepare.sh --reuse accepted symlink inside Metadata.appintents"
 fi
-pass "ci-prepare.sh --reuse restores Metadata.appintents, stays compatible when absent, and rejects symlinks"
+[[ ! -e "$REUSE_DIR/out-bad/DemoApp" && ! -e "$REUSE_DIR/out-bad/Metadata.appintents" && ! -L "$REUSE_DIR/out-bad/Metadata.appintents" ]] \
+    || fail "ci-prepare.sh --reuse left stray files after rejecting nested symlink"
+if run_reuse "$REUSE_DIR/dangling-top-symlink.zip" "$REUSE_DIR/out-dangling" >/dev/null 2>&1; then
+    fail "ci-prepare.sh --reuse accepted dangling top-level Metadata.appintents symlink"
+fi
+[[ ! -e "$REUSE_DIR/out-dangling/DemoApp" && ! -e "$REUSE_DIR/out-dangling/Metadata.appintents" && ! -L "$REUSE_DIR/out-dangling/Metadata.appintents" ]] \
+    || fail "ci-prepare.sh --reuse left stray files after rejecting dangling top-level symlink"
+if run_reuse "$REUSE_DIR/bin-symlink.zip" "$REUSE_DIR/out-bin-sym" >/dev/null 2>&1; then
+    fail "ci-prepare.sh --reuse accepted symlinked executable"
+fi
+[[ ! -e "$REUSE_DIR/out-bin-sym/DemoApp" && ! -L "$REUSE_DIR/out-bin-sym/DemoApp" ]] \
+    || fail "ci-prepare.sh --reuse left stray symlinked executable"
+pass "ci-prepare.sh --reuse restores Metadata.appintents, stays compatible when absent, and rejects nested/dangling/binary symlinks cleanly"
 
-# 7d: build.sh --unsigned copies Metadata.appintents and rejects symlinks inside it
+# 7d: build.sh --unsigned copies Metadata.appintents and rejects nested and top-level symlinks
 PREBUILT_INTENTS="$TMP_DIR/prebuilt-intents"
 mkdir -p "$PREBUILT_INTENTS/Metadata.appintents"
 cp "$BUILD_REPO/fake-bin/DemoApp" "$PREBUILT_INTENTS/DemoApp"
@@ -798,6 +894,32 @@ if (
 ) >/dev/null 2>&1; then
     fail "build.sh --unsigned accepted symlink inside Metadata.appintents"
 fi
-pass "build.sh --unsigned copies Metadata.appintents and blocks symlinks"
+rm -rf -- "$PREBUILT_INTENTS/Metadata.appintents"
+mkdir -p "$TMP_DIR/real-intents-dir"
+printf 'sneaky' > "$TMP_DIR/real-intents-dir/extract.actionsdata"
+ln -s "$TMP_DIR/real-intents-dir" "$PREBUILT_INTENTS/Metadata.appintents"
+if (
+    cd "$BUILD_REPO" || exit 1
+    MODA_OUTPUT_DIR="$TMP_DIR/intents-top-sym" \
+    MODA_SIGNING_DIR="$TMP_DIR/nonexistent-signing-dir" \
+    MODA_PREBUILT="$PREBUILT_INTENTS/DemoApp" \
+    MODA_EXTRA_RESOURCES="good.txt" \
+    bash "$MOCK_SCRIPTS/build.sh" --unsigned
+) >/dev/null 2>&1; then
+    fail "build.sh --unsigned accepted top-level Metadata.appintents symlink"
+fi
+rm -f -- "$PREBUILT_INTENTS/Metadata.appintents"
+ln -s /nonexistent/dangling-intents "$PREBUILT_INTENTS/Metadata.appintents"
+if (
+    cd "$BUILD_REPO" || exit 1
+    MODA_OUTPUT_DIR="$TMP_DIR/intents-dangling-sym" \
+    MODA_SIGNING_DIR="$TMP_DIR/nonexistent-signing-dir" \
+    MODA_PREBUILT="$PREBUILT_INTENTS/DemoApp" \
+    MODA_EXTRA_RESOURCES="good.txt" \
+    bash "$MOCK_SCRIPTS/build.sh" --unsigned
+) >/dev/null 2>&1; then
+    fail "build.sh --unsigned accepted dangling top-level Metadata.appintents symlink"
+fi
+pass "build.sh --unsigned copies Metadata.appintents and blocks nested and top-level symlinks"
 
 echo "ALL HARDENING TESTS PASSED"

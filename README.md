@@ -10,7 +10,7 @@ Shared reusable GitHub Actions workflows for Moda Innovation’s native macOS ap
 .github/workflows/
   ci.yml                         # Self-test: bash -n, shellcheck and all unit tests
   macos-ci.yml                   # CI: tests and builds in parallel, rehearses ad hoc signing, packaging and release, uploads main artifacts
-  macos-release.yml              # Release: two isolated jobs (unprivileged build -> privileged signing, DMG, Sparkle, GitHub Release and R2)
+  macos-release.yml              # Release: three isolated jobs (cancel duplicate CI, unprivileged build -> privileged signing, DMG, Sparkle, GitHub Release and R2)
   macos-verify-distribution.yml  # Distribution check: Sparkle appcast.xml (with Ed25519 verification), DMG and website download links
 scripts/macos/
   lib.sh                         # Loads and validates app settings from Resources/Info.plist and the environment
@@ -173,7 +173,7 @@ Notes:
 - `app_name`: optional app name.
 - `extra_download_urls`: optional list of website download URLs (302 redirects to `dl.modainnovation.com` or GitHub Releases are supported).
 - `r2_public_base_url` / `r2_app_slug`: optional overrides for the public R2 base URL and slug.
-- `runs_on`.
+- `runs_on`: runner label (defaults to `ubuntu-latest`).
 
 ## R2-only self-update for private repositories (such as `modahub`)
 
