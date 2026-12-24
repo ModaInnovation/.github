@@ -107,7 +107,7 @@ on:
         description: 'GitHub Release 说明正文'
         type: string
         required: false
-        default: '适用于 Apple 芯片 Mac，需 macOS 15 或更新版本。使用自签名证书，尚未通过 Apple 公证。'
+        default: "For Macs with Apple silicon running macOS 15 or later.\n\n适用于 Apple 芯片 Mac，需 macOS 15 或更新版本。"
       runs_on:
         description: 'GitHub Actions macOS runner 标签'
         type: string

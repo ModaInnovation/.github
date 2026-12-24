@@ -9,7 +9,9 @@ moda_load_config
 version=$(plutil -extract CFBundleShortVersionString raw "$MODA_INFO_PLIST")
 tag="v$version"
 [[ "$tag" == "$GITHUB_REF_NAME" ]] || exit 1
-notes="${MODA_RELEASE_NOTES:-适用于 Apple 芯片 Mac，需 macOS 15 或更新版本。使用自签名证书，尚未通过 Apple 公证。}"
+notes="${MODA_RELEASE_NOTES:-For Macs with Apple silicon running macOS 15 or later.
+
+适用于 Apple 芯片 Mac，需 macOS 15 或更新版本。}"
 
 cd "$MODA_OUTPUT_DIR"
 dmg="${MODA_APP_NAME}-${version}-arm64.dmg"
