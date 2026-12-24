@@ -2,6 +2,10 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+STATIC_ONLY=false
+if [[ "${1:-}" == "--static-only" ]]; then
+    STATIC_ONLY=true
+fi
 LIB_SCRIPT="$ROOT_DIR/scripts/macos/lib.sh"
 PREPARE_SIGNING="$ROOT_DIR/scripts/macos/prepare-signing.sh"
 UNPACK_SCRIPT="$ROOT_DIR/scripts/macos/unpack-unsigned-app.sh"
@@ -40,6 +44,7 @@ EOF
 }
 
 # --- Test 1: lib.sh CFBundleIdentifier & CFBundleName validation ---
+if [[ "$STATIC_ONLY" == false ]]; then
 LIB_REPO="$TMP_DIR/lib-repo"
 mkdir -p "$LIB_REPO/Resources"
 
@@ -414,6 +419,7 @@ for sym_case in frameworks license infoplist contents; do
 done
 [[ "$(cat "$SENTINEL_FILE")" == "DO_NOT_OVERWRITE" ]] || fail "sentinel file was modified through symlink!"
 pass "sign-and-package.sh refreshes Info.plist, cleans stale artifacts, and blocks critical-path symlinks"
+fi
 
 # --- Test 6: static workflow & script security invariants ---
 python3 - "$ROOT_DIR" <<'PY'
@@ -445,14 +451,30 @@ assert 'MODA_SIGNING_DIR=$RUNNER_TEMP/moda-signing' in rel_text
 assert ".build/signing" not in rel_text, "macos-release.yml must never place signing dir inside workspace"
 assert "unsigned_app_artifact: ${{ steps.pack_unsigned.outputs.artifact_name }}" in rel_text
 assert "name: ${{ needs.build.outputs.unsigned_app_artifact }}" in rel_text
-assert "\n  build:\n" in rel_text and "\n  sign-and-publish:\n" in rel_text
+assert "\n  cancel-duplicate-ci:\n" in rel_text and "\n  build:\n" in rel_text and "\n  sign-and-publish:\n" in rel_text
+assert rel_text.index("\n  cancel-duplicate-ci:\n") < rel_text.index("\n  build:\n")
+cancel_section = rel_text.split("\n  cancel-duplicate-ci:\n", 1)[1].split("\n  build:\n", 1)[0]
+assert "runs-on: ubuntu-latest" in cancel_section, "cancel-duplicate-ci must run on ubuntu-latest"
+assert "actions: write" in cancel_section, "cancel-duplicate-ci must request actions: write"
+assert "contents: write" not in cancel_section, "cancel-duplicate-ci must not request contents: write"
+assert "secrets." not in cancel_section and "secrets[" not in cancel_section, "cancel-duplicate-ci must not access secrets"
+assert "\n    environment:" not in cancel_section, "cancel-duplicate-ci must not bind release_environment"
+assert "actions/checkout" not in cancel_section, "cancel-duplicate-ci must not check out repository code"
+assert "REF_TYPE: ${{ github.ref_type }}" in cancel_section
+assert "REPO_OWNER: ${{ github.repository_owner }}" in cancel_section
 build_section = rel_text.split("\n  build:\n", 1)[1].split("\n  sign-and-publish:\n", 1)[0]
+assert "\n    needs:" not in build_section, "build job must not wait on cancel-duplicate-ci"
+assert "plutil -lint -s" in build_section, "build job must run fast .strings lint check"
+assert "SURequireSignedFeed" in build_section, "build job must verify Sparkle plist booleans"
 assert "secrets." not in build_section and "secrets[" not in build_section, "build job must not access any secrets"
 assert "\n    environment:" not in build_section, "build job must not bind release_environment"
 sign_section = rel_text.split("\n  sign-and-publish:\n", 1)[1]
 assert "./build.sh" not in sign_section, "sign-and-publish must never invoke caller ./build.sh"
 assert "MODA_POST_BUNDLE_SCRIPT" not in sign_section, "sign-and-publish must never invoke post_bundle_script"
 assert "MODA_TEST_COMMAND" not in sign_section, "sign-and-publish must never invoke test_command"
+
+verify_text = open(os.path.join(root, ".github", "workflows", "macos-verify-distribution.yml"), encoding="utf-8").read()
+assert "default: 'ubuntu-latest'" in verify_text, "macos-verify-distribution.yml must default runs_on to ubuntu-latest"
 
 # 6b2: macos-release.yml explicit workflow_call.secrets & smooth fallback inputs
 wf_call_block = rel_text.split("\njobs:\n", 1)[0]
@@ -523,11 +545,12 @@ for name in ("macos-ci.yml", "macos-release.yml", "macos-verify-distribution.yml
     assert expected_ref in t, f"{name} missing exact workflow_ref check: {expected_ref}"
     assert 'if [[ "$CALLABLE_WORKFLOW_SHA" != "$INFRA_REF" ]]; then' in t, f"{name} missing strict workflow_sha equality check"
 
-# 6d: [M2] ci.yml must run shellcheck unconditionally on ubuntu-latest lint job
+# 6d: [M2] ci.yml must run shellcheck unconditionally on ubuntu-latest lint job and Linux tests
 ci_text = open(os.path.join(root, ".github", "workflows", "ci.yml"), encoding="utf-8").read()
 assert "ubuntu-latest" in ci_text, "ci.yml missing ubuntu-latest lint job"
 assert "shellcheck -x -P scripts/macos scripts/macos/*.sh tests/*.sh" in ci_text
 assert "if command -v shellcheck" not in ci_text, "ci.yml must not silently skip shellcheck"
+assert "bash tests/test-linux.sh" in ci_text, "ci.yml missing Linux cross-platform test job"
 
 # 6e: Every curl -L / --location in scripts/macos/*.sh must enforce --proto '=https' and --proto-redir '=https'
 for sh in sorted(glob.glob(os.path.join(root, "scripts", "macos", "*.sh"))):
@@ -543,5 +566,238 @@ for sh in sorted(glob.glob(os.path.join(root, "scripts", "macos", "*.sh"))):
             assert "--proto-redir '=https'" in stmt, f"{sh}:{i+1} curl missing --proto-redir '=https'"
 PY
 pass "static security invariants verified across workflows and scripts"
+
+if [[ "$STATIC_ONLY" == true ]]; then
+    echo "ALL STATIC HARDENING TESTS PASSED"
+    exit 0
+fi
+
+# --- Test 7: Sparkle cache, staged SwiftPM overlap, Metadata.appintents reuse ---
+# 7a: sparkle.sh MODA_SPARKLE_CACHE_DIR hit, symlink rejection, and tampered-hash rejection (100% offline)
+SPK_TEST="$TMP_DIR/sparkle-cache-test"
+mkdir -p "$SPK_TEST/cache" "$SPK_TEST/repo" "$SPK_TEST/src/Sparkle.framework" "$SPK_TEST/src/bin" "$SPK_TEST/shims"
+printf 'lic\n' > "$SPK_TEST/src/LICENSE"
+printf 'fw\n' > "$SPK_TEST/src/Sparkle.framework/Sparkle"
+printf '#!/bin/sh\n' > "$SPK_TEST/src/bin/sign_update"
+tar -cJf "$SPK_TEST/cache/Sparkle-2.11.0.tar.xz" -C "$SPK_TEST/src" ./Sparkle.framework ./LICENSE ./bin/sign_update
+printf 'fake-spm-zip' > "$SPK_TEST/cache/Sparkle-2.11.0.zip"
+FAKE_TAR_SHA=$(shasum -a 256 "$SPK_TEST/cache/Sparkle-2.11.0.tar.xz" | awk '{print tolower($1)}')
+FAKE_ZIP_SHA=$(shasum -a 256 "$SPK_TEST/cache/Sparkle-2.11.0.zip" | awk '{print tolower($1)}')
+
+python3 - "$ROOT_DIR/scripts/macos/sparkle.sh" "$SPK_TEST/sparkle.sh" "$FAKE_TAR_SHA" "$FAKE_ZIP_SHA" <<'PY'
+import re, sys
+src, dst, tar_sha, zip_sha = sys.argv[1:5]
+text = open(src, encoding="utf-8").read()
+text = re.sub(r'^SPARKLE_TAR_SHA256=.*$', f'SPARKLE_TAR_SHA256={tar_sha}', text, flags=re.M)
+text = re.sub(r'^SPARKLE_ZIP_SHA256=.*$', f'SPARKLE_ZIP_SHA256={zip_sha}', text, flags=re.M)
+open(dst, "w", encoding="utf-8").write(text)
+PY
+chmod +x "$SPK_TEST/sparkle.sh"
+
+cat > "$SPK_TEST/shims/curl" <<'SHIM'
+#!/bin/bash
+echo "curl-should-not-run" >&2
+exit 99
+SHIM
+chmod +x "$SPK_TEST/shims/curl"
+
+SPK_ZIP_OUT=$(cd "$SPK_TEST/repo" && PATH="$SPK_TEST/shims:$PATH" MODA_SPARKLE_CACHE_DIR="$SPK_TEST/cache" bash "$SPK_TEST/sparkle.sh" --spm)
+[[ "$SPK_ZIP_OUT" == "$SPK_TEST/repo/.build/Sparkle-2.11.0.zip" && -f "$SPK_ZIP_OUT" ]] || fail "sparkle.sh --spm cache hit failed"
+SPK_TAR_OUT=$(cd "$SPK_TEST/repo" && PATH="$SPK_TEST/shims:$PATH" MODA_SPARKLE_CACHE_DIR="$SPK_TEST/cache" bash "$SPK_TEST/sparkle.sh")
+[[ -f "$SPK_TAR_OUT/Sparkle.framework/Sparkle" ]] || fail "sparkle.sh tar.xz cache hit failed"
+rm -rf -- "$SPK_TAR_OUT" "$SPK_TEST/repo/.build"
+
+# Symlink in cache must be rejected (falls back to curl shim exit 99)
+mv "$SPK_TEST/cache/Sparkle-2.11.0.zip" "$SPK_TEST/cache/real.zip"
+ln -s "$SPK_TEST/cache/real.zip" "$SPK_TEST/cache/Sparkle-2.11.0.zip"
+if (cd "$SPK_TEST/repo" && PATH="$SPK_TEST/shims:$PATH" MODA_SPARKLE_CACHE_DIR="$SPK_TEST/cache" bash "$SPK_TEST/sparkle.sh" --spm) >/dev/null 2>&1; then
+    fail "sparkle.sh accepted symlinked cache file"
+fi
+rm -f "$SPK_TEST/cache/Sparkle-2.11.0.zip"
+printf 'tampered' > "$SPK_TEST/cache/Sparkle-2.11.0.zip"
+if (cd "$SPK_TEST/repo" && PATH="$SPK_TEST/shims:$PATH" MODA_SPARKLE_CACHE_DIR="$SPK_TEST/cache" bash "$SPK_TEST/sparkle.sh" --spm) >/dev/null 2>&1; then
+    fail "sparkle.sh accepted tampered cache file"
+fi
+pass "sparkle.sh uses verified MODA_SPARKLE_CACHE_DIR and rejects symlinks and tampered hashes"
+
+# 7b: ci-prepare.sh staged swiftpm build-then-overlap, cache isolation, and error propagation
+CIP_TEST="$TMP_DIR/ci-prepare-test"
+CIP_SCRIPTS="$CIP_TEST/scripts"
+CIP_REPO="$CIP_TEST/repo"
+CIP_SHIMS="$CIP_TEST/shims"
+CIP_LOG="$CIP_TEST/calls.log"
+CIP_GLOBAL_CACHE="$CIP_TEST/global-spm-cache"
+mkdir -p "$CIP_SCRIPTS" "$CIP_REPO/Resources" "$CIP_SHIMS" "$CIP_GLOBAL_CACHE"
+cp "$ROOT_DIR/scripts/macos/lib.sh" "$ROOT_DIR/scripts/macos/ci-prepare.sh" "$CIP_SCRIPTS/"
+write_plist "$CIP_REPO/Resources/Info.plist" "DemoApp" "com.modainnovation.demoapp" "1.0.0"
+printf '// fake Package.swift\n' > "$CIP_REPO/Package.swift"
+printf 'seed\n' > "$CIP_GLOBAL_CACHE/marker.txt"
+
+cat > "$CIP_SCRIPTS/sparkle.sh" <<'SHIM'
+#!/bin/bash
+printf 'sparkle %s\n' "$*" >> "$CIP_LOG"
+case "${1:-}" in
+    --version) printf '2.11.0\n' ;;
+    --spm)
+        mkdir -p .build
+        printf 'spm-zip' > .build/Sparkle-2.11.0.zip
+        printf '%s/.build/Sparkle-2.11.0.zip\n' "$PWD"
+        ;;
+    *) echo "unexpected-tar-download" >> "$CIP_LOG"; exit 98 ;;
+esac
+SHIM
+cat > "$CIP_SCRIPTS/compile.sh" <<'SHIM'
+#!/bin/bash
+printf 'compile cache=%s global=%s exists=%s sparkle_arg=%s\n' \
+    "${MODA_SWIFTPM_CACHE_PATH:-}" "${MODA_SWIFTPM_GLOBAL_CACHE:-}" \
+    "$([[ -f "${MODA_SWIFTPM_CACHE_PATH:-}/marker.txt" ]] && echo yes || echo no)" \
+    "${1:-<empty>}" >> "$CIP_LOG"
+if [[ -z "${MODA_SWIFTPM_CACHE_PATH:-}" || "$MODA_SWIFTPM_CACHE_PATH" == "${MODA_SWIFTPM_GLOBAL_CACHE:-}" ]]; then
+    exit 41
+fi
+if [[ -n "${MODA_SPARKLE_ARCHIVE:-}" ]]; then
+    echo "MODA_SPARKLE_ARCHIVE-must-not-be-set" >> "$CIP_LOG"
+    exit 42
+fi
+sleep 0.1
+exit "${MOCK_COMPILE_RC:-0}"
+SHIM
+cat > "$CIP_SHIMS/swift" <<'SHIM'
+#!/bin/bash
+printf 'swift %s\n' "$*" >> "$CIP_LOG"
+exit 0
+SHIM
+chmod +x "$CIP_SCRIPTS/sparkle.sh" "$CIP_SCRIPTS/compile.sh" "$CIP_SHIMS/swift"
+
+: > "$CIP_LOG"
+TEST_LOG_CMD="printf 'test-run\n' >> '$CIP_LOG'"
+(
+    cd "$CIP_REPO" || exit 1
+    PATH="$CIP_SHIMS:$PATH" \
+    CIP_LOG="$CIP_LOG" \
+    RUNNER_TEMP="$CIP_TEST/runner-temp" \
+    MODA_BUILD_MODE="swiftpm" \
+    MODA_PREBUILT="$CIP_REPO/.build/bin/DemoApp" \
+    MODA_SWIFTPM_GLOBAL_CACHE="$CIP_GLOBAL_CACHE" \
+    MODA_TEST_COMMAND="$TEST_LOG_CMD" \
+    bash "$CIP_SCRIPTS/ci-prepare.sh"
+)
+[[ -f "$CIP_GLOBAL_CACHE/artifacts/https___github_com_sparkle_project_Sparkle_releases_download_2_11_0_Sparkle_for_Swift_Package_Manager_zip" ]] \
+    || fail "ci-prepare.sh did not seed SwiftPM Sparkle artifact cache"
+python3 - "$CIP_LOG" <<'PY'
+import sys
+lines = [l.strip() for l in open(sys.argv[1]) if l.strip()]
+assert not any("unexpected-tar-download" in l for l in lines), lines
+build_idx = next(i for i, l in enumerate(lines) if l.startswith("swift build --build-tests"))
+test_idx = next(i for i, l in enumerate(lines) if l == "test-run")
+comp_idx = next(i for i, l in enumerate(lines) if l.startswith("compile "))
+assert build_idx < test_idx and build_idx < comp_idx, lines
+assert "exists=yes sparkle_arg=<empty>" in lines[comp_idx], lines[comp_idx]
+PY
+
+# Verify compile failure and test failure both propagate cleanly
+if (
+    cd "$CIP_REPO" && PATH="$CIP_SHIMS:$PATH" CIP_LOG="$CIP_LOG" RUNNER_TEMP="$CIP_TEST/runner-temp" \
+    MODA_BUILD_MODE="swiftpm" MODA_PREBUILT="$CIP_REPO/.build/bin/DemoApp" \
+    MODA_SWIFTPM_GLOBAL_CACHE="$CIP_GLOBAL_CACHE" MOCK_COMPILE_RC=17 \
+    MODA_TEST_COMMAND="exit 0" bash "$CIP_SCRIPTS/ci-prepare.sh"
+) >/dev/null 2>&1; then
+    fail "ci-prepare.sh swallowed compile failure"
+fi
+if (
+    cd "$CIP_REPO" && PATH="$CIP_SHIMS:$PATH" CIP_LOG="$CIP_LOG" RUNNER_TEMP="$CIP_TEST/runner-temp" \
+    MODA_BUILD_MODE="swiftpm" MODA_PREBUILT="$CIP_REPO/.build/bin/DemoApp" \
+    MODA_SWIFTPM_GLOBAL_CACHE="$CIP_GLOBAL_CACHE" MOCK_COMPILE_RC=0 \
+    MODA_TEST_COMMAND="exit 19" bash "$CIP_SCRIPTS/ci-prepare.sh"
+) >/dev/null 2>&1; then
+    fail "ci-prepare.sh swallowed test failure"
+fi
+pass "ci-prepare.sh stages swift build --build-tests, seeds Sparkle cache without MODA_SPARKLE_ARCHIVE, clones cache, and propagates errors"
+
+# 7c: ci-prepare.sh --reuse Metadata.appintents restore, absent compatibility, and symlink rejection
+REUSE_DIR="$TMP_DIR/reuse-test"
+mkdir -p "$REUSE_DIR/with-intents/Metadata.appintents" "$REUSE_DIR/without-intents" "$REUSE_DIR/shims"
+cp "$BUILD_REPO/fake-bin/DemoApp" "$REUSE_DIR/with-intents/DemoApp"
+printf 'actionsdata' > "$REUSE_DIR/with-intents/Metadata.appintents/extract.actionsdata"
+cp "$BUILD_REPO/fake-bin/DemoApp" "$REUSE_DIR/without-intents/DemoApp"
+(cd "$REUSE_DIR/with-intents" && zip -q -r "$REUSE_DIR/with-intents.zip" DemoApp Metadata.appintents)
+(cd "$REUSE_DIR/without-intents" && zip -q "$REUSE_DIR/without-intents.zip" DemoApp)
+python3 - "$REUSE_DIR/bad-symlink.zip" "$BUILD_REPO/fake-bin/DemoApp" <<'PY'
+import sys, zipfile
+with zipfile.ZipFile(sys.argv[1], "w") as zf:
+    zf.write(sys.argv[2], "DemoApp")
+    zi = zipfile.ZipInfo("Metadata.appintents/evil")
+    zi.create_system = 3
+    zi.external_attr = 0o120777 << 16
+    zf.writestr(zi, "/etc/hosts")
+PY
+
+cat > "$REUSE_DIR/shims/gh" <<'SHIM'
+#!/bin/bash
+case "$2" in
+    *workflows/*/runs*) printf '12345\n' ;;
+    *runs/12345/artifacts*)
+        digest="sha256:$(shasum -a 256 "$MOCK_ART_ZIP" | awk '{print tolower($1)}')"
+        printf '67890\t%s\t%s\n' "$digest" "$GITHUB_SHA"
+        ;;
+    *artifacts/67890/zip*) cat "$MOCK_ART_ZIP" ;;
+    *) exit 1 ;;
+esac
+SHIM
+chmod +x "$REUSE_DIR/shims/gh"
+
+run_reuse() {
+    local zip_path=$1 out_dir=$2
+    rm -rf -- "$out_dir"
+    (
+        cd "$CIP_REPO" || exit 1
+        PATH="$REUSE_DIR/shims:$PATH" \
+        GITHUB_REPOSITORY="ModaInnovation/demoapp" \
+        GITHUB_SHA="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" \
+        GH_TOKEN="tok" \
+        RUNNER_TEMP="$REUSE_DIR/tmp" \
+        MOCK_ART_ZIP="$zip_path" \
+        MODA_BUILD_MODE="swiftc" \
+        MODA_PREBUILT="$out_dir/DemoApp" \
+        MODA_TEST_COMMAND="echo fallback-ran; exit 55" \
+        bash "$CIP_SCRIPTS/ci-prepare.sh" --reuse
+    )
+}
+mkdir -p "$REUSE_DIR/tmp"
+run_reuse "$REUSE_DIR/with-intents.zip" "$REUSE_DIR/out-with" >/dev/null
+[[ -f "$REUSE_DIR/out-with/Metadata.appintents/extract.actionsdata" ]] || fail "ci-prepare.sh --reuse missed Metadata.appintents"
+run_reuse "$REUSE_DIR/without-intents.zip" "$REUSE_DIR/out-without" >/dev/null
+[[ -f "$REUSE_DIR/out-without/DemoApp" && ! -e "$REUSE_DIR/out-without/Metadata.appintents" ]] || fail "ci-prepare.sh --reuse regressed without Metadata.appintents"
+if run_reuse "$REUSE_DIR/bad-symlink.zip" "$REUSE_DIR/out-bad" >/dev/null 2>&1; then
+    fail "ci-prepare.sh --reuse accepted symlink inside Metadata.appintents"
+fi
+pass "ci-prepare.sh --reuse restores Metadata.appintents, stays compatible when absent, and rejects symlinks"
+
+# 7d: build.sh --unsigned copies Metadata.appintents and rejects symlinks inside it
+PREBUILT_INTENTS="$TMP_DIR/prebuilt-intents"
+mkdir -p "$PREBUILT_INTENTS/Metadata.appintents"
+cp "$BUILD_REPO/fake-bin/DemoApp" "$PREBUILT_INTENTS/DemoApp"
+printf 'intent-meta' > "$PREBUILT_INTENTS/Metadata.appintents/extract.actionsdata"
+INTENTS_APP=$(
+    cd "$BUILD_REPO" || exit 1
+    MODA_OUTPUT_DIR="$TMP_DIR/intents-out" \
+    MODA_SIGNING_DIR="$TMP_DIR/nonexistent-signing-dir" \
+    MODA_PREBUILT="$PREBUILT_INTENTS/DemoApp" \
+    MODA_EXTRA_RESOURCES="good.txt" \
+    bash "$MOCK_SCRIPTS/build.sh" --unsigned
+)
+[[ -f "$INTENTS_APP/Contents/Resources/Metadata.appintents/extract.actionsdata" ]] || fail "build.sh --unsigned failed to copy Metadata.appintents"
+ln -s /etc/hosts "$PREBUILT_INTENTS/Metadata.appintents/evil-link"
+if (
+    cd "$BUILD_REPO" || exit 1
+    MODA_OUTPUT_DIR="$TMP_DIR/intents-bad" \
+    MODA_SIGNING_DIR="$TMP_DIR/nonexistent-signing-dir" \
+    MODA_PREBUILT="$PREBUILT_INTENTS/DemoApp" \
+    MODA_EXTRA_RESOURCES="good.txt" \
+    bash "$MOCK_SCRIPTS/build.sh" --unsigned
+) >/dev/null 2>&1; then
+    fail "build.sh --unsigned accepted symlink inside Metadata.appintents"
+fi
+pass "build.sh --unsigned copies Metadata.appintents and blocks symlinks"
 
 echo "ALL HARDENING TESTS PASSED"

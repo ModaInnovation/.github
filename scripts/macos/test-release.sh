@@ -68,6 +68,15 @@ for lproj in Resources/*.lproj; do
 done
 shopt -u nullglob
 
+if [[ -d "$resources/Metadata.appintents" && ! -L "$resources/Metadata.appintents" ]]; then
+    appintents_links=$(find "$resources/Metadata.appintents" -type l)
+    if [[ -z "$appintents_links" ]]; then
+        prebuilt_dir=$(dirname "$MODA_PREBUILT")
+        rm -rf -- "$prebuilt_dir/Metadata.appintents"
+        ditto --noextattr --norsrc "$resources/Metadata.appintents" "$prebuilt_dir/Metadata.appintents"
+    fi
+fi
+
 export MODA_SIGNING_DIR="$work/keys"
 bash "$SCRIPT_DIR/appcast.sh"
 xml="$MODA_OUTPUT_DIR/appcast.xml"

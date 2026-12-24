@@ -6,11 +6,12 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 source "$SCRIPT_DIR/lib.sh"
 moda_load_config
 
-sparkle=${1:?请提供 Sparkle 目录}
+sparkle=${1:-}
 output=${2:?请提供可执行文件路径}
 bundles_dir=${3:-$(dirname "$output")}
 
 if [[ -n "${MODA_COMPILE_SCRIPT:-}" ]]; then
+    : "${sparkle:?请提供 Sparkle 目录}"
     if [[ ! -f "$MODA_COMPILE_SCRIPT" ]]; then
         echo "未找到自定义编译脚本：$MODA_COMPILE_SCRIPT" >&2
         exit 1
@@ -21,6 +22,7 @@ fi
 build_mode="${MODA_BUILD_MODE:-swiftc}"
 case "$build_mode" in
     swiftc)
+        : "${sparkle:?请提供 Sparkle 目录}"
         min_macos=$(plutil -extract LSMinimumSystemVersion raw "$MODA_INFO_PLIST")
         source_dir="${MODA_SOURCE_DIR:-Sources/${MODA_APP_NAME}}"
         swiftc -O -whole-module-optimization -num-threads 3 \
@@ -35,9 +37,15 @@ case "$build_mode" in
             exit 1
         fi
         scratch="${MODA_SWIFTPM_SCRATCH_PATH:-.build/release-spm}"
+        spm_cache_args=()
+        if [[ -n "${MODA_SWIFTPM_CACHE_PATH:-}" ]]; then
+            spm_cache_args=(--cache-path "$MODA_SWIFTPM_CACHE_PATH")
+        fi
         swift build -c release --arch arm64 --scratch-path "$scratch" \
+            ${spm_cache_args[@]+"${spm_cache_args[@]}"} \
             -Xlinker -rpath -Xlinker @executable_path/../Frameworks
-        bin_dir=$(swift build -c release --arch arm64 --scratch-path "$scratch" --show-bin-path)
+        bin_dir=$(swift build -c release --arch arm64 --scratch-path "$scratch" \
+            ${spm_cache_args[@]+"${spm_cache_args[@]}"} --show-bin-path)
         built="$bin_dir/${MODA_APP_NAME}"
         if [[ ! -f "$built" ]]; then
             echo "未找到 SwiftPM 可执行产物：$built" >&2

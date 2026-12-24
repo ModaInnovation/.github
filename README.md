@@ -69,7 +69,8 @@ jobs:
     if: github.event_name == 'push' && github.ref_type == 'tag' && github.repository_id == '1502809902' && vars.MODAPASTE_LOCAL_SIGNING != 'true'
     permissions:
       contents: write
-      actions: read
+      # Allows the no-checkout cancel-duplicate-ci job to cancel queued or just-started main push CI for the same SHA.
+      actions: write
     uses: ModaInnovation/.github/.github/workflows/macos-release.yml@<commit-sha>
     with:
       build_mode: swiftpm
@@ -84,21 +85,25 @@ jobs:
       contents: read
     uses: ModaInnovation/.github/.github/workflows/macos-verify-distribution.yml@<commit-sha>
     with:
+      # Defaults to ubuntu-latest (no macOS VM required).
       extra_download_urls: 'https://modainnovation.com/modapaste/download'
       infra_ref: <commit-sha>
 ```
 
 ## Security model and permission isolation
 
-- **Two isolated jobs (`macos-release.yml`)**:
-  - The `build` job has read-only permissions (`contents: read`, `actions: read`). It isn’t bound to `release_environment` and never touches signing certificates, the Sparkle private key or Cloudflare R2 credentials. It compiles, tests, runs `post_bundle_script`, assembles the unsigned `.app`, archives it and passes on the archive’s SHA-256.
+- **Three isolated jobs (`macos-release.yml`)**:
+  - The parallel `cancel-duplicate-ci` job runs on `ubuntu-latest` with only `actions: write`, no `release_environment`, no secrets and no repository checkout. It cancels queued or `<60s` in-progress `main` push CI runs for the same commit SHA while leaving completed or longer-running runs untouched for `--reuse`.
+  - The `build` job has read-only permissions (`contents: read`, `actions: read`). It isn’t bound to `release_environment` and never touches signing certificates, the Sparkle private key or Cloudflare R2 credentials. It runs fast `Info.plist` / `*.strings` checks, overlaps `swift test` with `swift build -c release` via a cloned SwiftPM cache, runs `post_bundle_script`, assembles the unsigned `.app`, archives it and passes on the archive’s SHA-256.
   - The `sign-and-publish` job is bound to `release_environment` and has `contents: write`. It must never run `./build.sh`, tests or `post_bundle_script` from the calling repository. It checks the unsigned artifact’s SHA-256 and unpacks it safely, unpacks signing material only in `$RUNNER_TEMP/moda-signing` (`umask 077`) and removes it under `if: always()`. Trusted shared scripts then handle code signing, DMG packaging, Sparkle signing, the GitHub Release and the R2 sync.
 - **Locked context and base URLs**:
   - `macos-release.yml` requires `github.ref_type == 'tag'` and `github.repository_owner == 'ModaInnovation'`.
   - R2 uploads prefer an upload proxy token scoped to each app’s prefix (`MODA_R2_UPLOAD_TOKEN`). Both the workflow and `upload-r2-release.sh` lock the proxy base URL to `https://notify.modainnovation.com/internal/r2` and reject any other host. The legacy direct upload is used only when `MODA_R2_UPLOAD_TOKEN` is missing, and both layers then lock `CLOUDFLARE_API_BASE_URL=https://api.cloudflare.com/client/v4`.
   - Tokens reach `curl` only through temporary header files created with `umask 077` / `chmod 600`. They must never appear in command-line arguments, and `--proto '=https' --proto-redir '=https'` is always set.
-- **End-to-end Ed25519 verification**:
-  - `verify-distribution.sh` reads `SUPublicEDKey` from the app’s `Resources/Info.plist` and uses Swift CryptoKit on macOS to verify the full feed signature of the R2 `appcast.xml` and the `sparkle:edSignature` of the DMG `<enclosure>`.
+- **Cross-platform end-to-end Ed25519 verification**:
+  - `macos-verify-distribution.yml` defaults to `ubuntu-latest`. `verify-distribution.sh` reads `SUPublicEDKey` via `plutil` or Python `plistlib`, parses `appcast.xml` via Python `xml.etree.ElementTree` (rejecting `<!DOCTYPE`/`<!ENTITY>`), and verifies the full feed signature and DMG `<enclosure>` signature with OpenSSL 3+ (`-rawin`) on Linux or Swift CryptoKit on macOS.
+- **Optional Sparkle archive cache**:
+  - `sparkle.sh` checks `${MODA_SPARKLE_CACHE_DIR:-/opt/moda-cache/sparkle}` before downloading, rejecting symlinks and requiring an exact SHA-256 match.
 
 ## Per-app differences and extension hooks
 

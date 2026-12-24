@@ -66,6 +66,14 @@ if [[ -n "$MODA_PREBUILT" ]]; then
         ditto --noextattr --norsrc "$bundle" "$app/Contents/Resources/$base"
     done
     shopt -u nullglob
+    if [[ -d "$prebuilt_dir/Metadata.appintents" && ! -L "$prebuilt_dir/Metadata.appintents" ]]; then
+        appintents_links=$(find "$prebuilt_dir/Metadata.appintents" -type l)
+        if [[ -n "$appintents_links" ]]; then
+            echo "预编译 Metadata.appintents 包含非法符号链接。" >&2
+            exit 1
+        fi
+        ditto --noextattr --norsrc "$prebuilt_dir/Metadata.appintents" "$app/Contents/Resources/Metadata.appintents"
+    fi
 else
     bash "$SCRIPT_DIR/compile.sh" "$sparkle" "$executable" "$app/Contents/Resources"
 fi
