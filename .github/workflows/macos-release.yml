@@ -161,6 +161,125 @@ on:
         required: false
 
 jobs:
+  # Job 0（无检出取消重复 CI）：并行运行在 ubuntu-latest，不阻塞 build。
+  # 仅持 actions: write，不绑定 release_environment，不接触任何 Secrets，不检出或执行调用方代码。
+  cancel-duplicate-ci:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - name: 校验发布上下文与 infra_ref
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REPO_OWNER: ${{ github.repository_owner }}
+          INFRA_REF: ${{ inputs.infra_ref }}
+          CALLABLE_WORKFLOW_REF: ${{ job.workflow_ref }}
+          CALLABLE_WORKFLOW_SHA: ${{ job.workflow_sha }}
+        run: |
+          if [[ "$REF_TYPE" != "tag" ]]; then
+            echo "::error::macos-release.yml 仅允许在 tag 上下文触发（当前 ref_type=${REF_TYPE}）。" >&2
+            exit 1
+          fi
+          if [[ "$REPO_OWNER" != "ModaInnovation" ]]; then
+            echo "::error::macos-release.yml 仅允许在 ModaInnovation 组织仓库中执行（当前 owner=${REPO_OWNER}）。" >&2
+            exit 1
+          fi
+          if [[ ! "$INFRA_REF" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::inputs.infra_ref 必须为 40 位小写十六进制提交 SHA（实际：${INFRA_REF}）。" >&2
+            exit 1
+          fi
+          workflow_ref_expected="ModaInnovation/.github/.github/workflows/macos-release.yml@${INFRA_REF}"
+          if [[ "$CALLABLE_WORKFLOW_REF" != "$workflow_ref_expected" ]]; then
+            echo "::error::job.workflow_ref (${CALLABLE_WORKFLOW_REF}) 必须精确等于 ${workflow_ref_expected}。" >&2
+            exit 1
+          fi
+          if [[ "$CALLABLE_WORKFLOW_SHA" != "$INFRA_REF" ]]; then
+            echo "::error::job.workflow_sha (${CALLABLE_WORKFLOW_SHA}) 必须等于 inputs.infra_ref (${INFRA_REF})。" >&2
+            exit 1
+          fi
+      - name: 取消同提交排队中或刚启动的重复 main CI
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          WORKFLOW_FILE: ${{ inputs.workflow_file }}
+          TARGET_SHA: ${{ github.sha }}
+          CURRENT_RUN_ID: ${{ github.run_id }}
+        run: |
+          if [[ ! "$WORKFLOW_FILE" =~ ^[A-Za-z0-9._-]+\.(yml|yaml)$ || "$WORKFLOW_FILE" == *".."* ]]; then
+            echo "::error::inputs.workflow_file 格式无效：${WORKFLOW_FILE}" >&2
+            exit 1
+          fi
+          runs_file=$(mktemp)
+          trap 'rm -f -- "$runs_file"' EXIT
+          if ! gh api "repos/${GH_REPO}/actions/workflows/${WORKFLOW_FILE}/runs?event=push&branch=main&head_sha=${TARGET_SHA}&per_page=20" > "$runs_file"; then
+            echo "::warning::无法查询重复 main CI 运行列表，跳过取消。"
+            exit 0
+          fi
+          run_ids=$(RUNS_FILE="$runs_file" TARGET_SHA="$TARGET_SHA" CURRENT_RUN_ID="$CURRENT_RUN_ID" python3 - <<'PY'
+          from datetime import datetime, timezone
+          import json
+          import os
+          import sys
+
+          runs_file = os.environ["RUNS_FILE"]
+          target_sha = os.environ["TARGET_SHA"]
+          current_run_id = os.environ["CURRENT_RUN_ID"]
+          try:
+              with open(runs_file, "r", encoding="utf-8") as fh:
+                  data = json.load(fh)
+          except Exception as exc:
+              print(f"::warning::解析运行列表 JSON 失败：{exc}", file=sys.stderr)
+              raise SystemExit(0)
+
+          runs = data.get("workflow_runs")
+          if not isinstance(runs, list):
+              raise SystemExit(0)
+
+          def parse_iso(val):
+              if not isinstance(val, str) or not val:
+                  return None
+              s = val[:-1] + "+00:00" if val.endswith("Z") else val
+              try:
+                  dt = datetime.fromisoformat(s)
+                  return dt.astimezone(timezone.utc) if dt.tzinfo is not None else None
+              except ValueError:
+                  return None
+
+          now = datetime.now(timezone.utc)
+          for run in runs:
+              if not isinstance(run, dict):
+                  continue
+              rid = str(run.get("id", ""))
+              if not rid.isdigit() or rid == current_run_id:
+                  continue
+              if run.get("event") != "push" or run.get("head_branch") != "main" or run.get("head_sha") != target_sha:
+                  continue
+              repo_id = (run.get("repository") or {}).get("id")
+              head_repo_id = (run.get("head_repository") or {}).get("id")
+              if repo_id is None or head_repo_id is None or head_repo_id != repo_id:
+                  continue
+              status = run.get("status")
+              if status in ("queued", "requested", "waiting", "pending"):
+                  print(rid)
+              elif status == "in_progress":
+                  started = parse_iso(run.get("run_started_at") or run.get("created_at"))
+                  if started is not None and (now - started).total_seconds() < 60:
+                      print(rid)
+          PY
+          )
+          if [[ -z "$run_ids" ]]; then
+            echo "未发现需要取消的重复 main CI 运行。"
+            exit 0
+          fi
+          while IFS= read -r rid; do
+            [[ "$rid" =~ ^[0-9]+$ ]] || continue
+            echo "取消重复 main CI 运行：${rid} (sha=${TARGET_SHA})"
+            if ! gh api -X POST "repos/${GH_REPO}/actions/runs/${rid}/cancel" >/dev/null; then
+              echo "::warning::取消运行 ${rid} 失败，继续执行发布。"
+            fi
+          done <<< "$run_ids"
+
   # Job 1（无特权构建）：不绑定 release_environment，不接触任何签名/Sparkle/R2 Secrets。
   # 仅负责编译/测试与组装未签名 .app（含 post_bundle_script），产出经 SHA-256 绑定的归档。
   build:
@@ -235,6 +354,36 @@ jobs:
         run: |
           git merge-base --is-ancestor HEAD origin/main
           test "$(git rev-parse HEAD)" = "$(git rev-parse "${GITHUB_REF}^{commit}")"
+      - name: 快速静态校验本地化资源与更新安全键
+        run: |
+          python3 - <<'PY'
+          import base64
+          import os
+          import plistlib
+
+          plist_path = os.environ.get("MODA_INFO_PLIST") or "Resources/Info.plist"
+          with open(plist_path, "rb") as fh:
+              data = plistlib.load(fh)
+          if not isinstance(data, dict):
+              raise SystemExit(f"Info.plist 根节点必须为 dict：{plist_path}")
+          pub_key = data.get("SUPublicEDKey")
+          if not isinstance(pub_key, str) or not pub_key:
+              raise SystemExit("Info.plist 缺少有效的 SUPublicEDKey。")
+          try:
+              raw_key = base64.b64decode(pub_key, validate=True)
+          except Exception as exc:
+              raise SystemExit(f"SUPublicEDKey Base64 无效：{exc}")
+          if len(raw_key) != 32:
+              raise SystemExit(f"SUPublicEDKey 解码长度必须为 32 字节（实际：{len(raw_key)}）。")
+          for key in ("SURequireSignedFeed", "SURequireFeedBundleIdentifier", "SUVerifyUpdateBeforeExtraction"):
+              if data.get(key) is not True:
+                  raise SystemExit(f"Info.plist 键 {key} 必须为布尔值 true。")
+          PY
+          shopt -s nullglob
+          for strings_file in Resources/*.lproj/*.strings; do
+            plutil -lint -s "$strings_file"
+          done
+          shopt -u nullglob
       - name: 校验同一提交的主分支产物，未命中时重新测试和编译
         env:
           GH_TOKEN: ${{ github.token }}
@@ -411,7 +560,7 @@ jobs:
             echo "::warning::未配置 R2 上传凭据（MODA_R2_UPLOAD_TOKEN 或旧直传凭据），跳过 R2 同步上传。"
             exit 0
           fi
-          version=$(plutil -extract CFBundleShortVersionString raw Resources/Info.plist)
+          version=$(plutil -extract CFBundleShortVersionString raw "${MODA_INFO_PLIST:-Resources/Info.plist}")
           tag="v$version"
           dmg="$MODA_OUTPUT_DIR/${MODA_APP_NAME}-${version}-arm64.dmg"
           published_at=$(gh release view "$tag" --json publishedAt --jq '.publishedAt // empty' 2>/dev/null || true)

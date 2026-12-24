@@ -13,6 +13,36 @@ moda_env_var() {
     fi
 }
 
+moda_plist_get() {
+    local key=$1
+    local plist=$2
+    if command -v plutil >/dev/null 2>&1; then
+        plutil -extract "$key" raw "$plist"
+        return $?
+    fi
+    command -v python3 >/dev/null 2>&1 || {
+        echo "缺少 plutil 或 python3，无法读取 plist：$plist" >&2
+        return 1
+    }
+    python3 - "$plist" "$key" <<'PY'
+import plistlib
+import sys
+
+plist_path, key = sys.argv[1:3]
+with open(plist_path, "rb") as fh:
+    data = plistlib.load(fh)
+if not isinstance(data, dict) or key not in data:
+    raise SystemExit(1)
+val = data[key]
+if isinstance(val, bool):
+    print("true" if val else "false")
+elif isinstance(val, (str, int, float)):
+    print(val)
+else:
+    raise SystemExit(1)
+PY
+}
+
 moda_load_config() {
     local plist="${MODA_INFO_PLIST:-Resources/Info.plist}"
     if [[ ! -f "$plist" ]]; then
@@ -22,7 +52,7 @@ moda_load_config() {
 
     MODA_INFO_PLIST="$plist"
     if [[ -z "${MODA_APP_NAME:-}" ]]; then
-        MODA_APP_NAME=$(plutil -extract CFBundleName raw "$plist")
+        MODA_APP_NAME=$(moda_plist_get CFBundleName "$plist")
     fi
     if [[ ! "$MODA_APP_NAME" =~ ^[A-Za-z0-9]([A-Za-z0-9._-]| [A-Za-z0-9._-])*$ || "$MODA_APP_NAME" == *".."* ]]; then
         echo "无效的应用名称：$MODA_APP_NAME" >&2
@@ -30,7 +60,7 @@ moda_load_config() {
     fi
 
     if [[ -z "${MODA_EXECUTABLE_NAME:-}" ]]; then
-        if ! MODA_EXECUTABLE_NAME=$(plutil -extract CFBundleExecutable raw "$plist" 2>/dev/null); then
+        if ! MODA_EXECUTABLE_NAME=$(moda_plist_get CFBundleExecutable "$plist" 2>/dev/null); then
             MODA_EXECUTABLE_NAME="$MODA_APP_NAME"
         fi
     fi
@@ -39,7 +69,7 @@ moda_load_config() {
         exit 1
     fi
 
-    MODA_BUNDLE_ID=$(plutil -extract CFBundleIdentifier raw "$plist")
+    MODA_BUNDLE_ID=$(moda_plist_get CFBundleIdentifier "$plist")
     if [[ -z "$MODA_BUNDLE_ID" ]]; then
         echo "缺少 CFBundleIdentifier：$plist" >&2
         exit 1

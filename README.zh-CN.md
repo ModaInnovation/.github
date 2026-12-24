@@ -10,7 +10,7 @@ Moda Innovation 原生 macOS 应用（`modaBar`、`modaShot`、`modaTile`、`mod
 .github/workflows/
   ci.yml                         # 仓库自测：bash -n、shellcheck 与全部单元测试
   macos-ci.yml                   # CI：并行测试与编译、临时签名打包与发布演练、上传 main 产物
-  macos-release.yml              # Release：双 Job 权限隔离（无特权构建 -> 特权签名、DMG、Sparkle、GitHub Release 与 R2 发布）
+  macos-release.yml              # Release：三 Job 权限隔离（取消重复 CI、无特权构建 -> 特权签名、DMG、Sparkle、GitHub Release 与 R2 发布）
   macos-verify-distribution.yml  # 分发校验：校验 Sparkle appcast.xml（含 Ed25519 验签）、DMG 与官网直链下载
 scripts/macos/
   lib.sh                         # 从 Resources/Info.plist 与环境变量加载并校验应用配置
@@ -69,7 +69,8 @@ jobs:
     if: github.event_name == 'push' && github.ref_type == 'tag' && github.repository_id == '1502809902' && vars.MODAPASTE_LOCAL_SIGNING != 'true'
     permissions:
       contents: write
-      actions: read
+      # 供无检出任务 cancel-duplicate-ci 取消同提交排队中或刚启动的重复 main push CI。
+      actions: write
     uses: ModaInnovation/.github/.github/workflows/macos-release.yml@<commit-sha>
     with:
       build_mode: swiftpm
@@ -84,21 +85,25 @@ jobs:
       contents: read
     uses: ModaInnovation/.github/.github/workflows/macos-verify-distribution.yml@<commit-sha>
     with:
+      # 默认运行在 ubuntu-latest（无需 macOS 虚拟机）。
       extra_download_urls: 'https://modainnovation.com/modapaste/download'
       infra_ref: <commit-sha>
 ```
 
 ## 安全架构与权限隔离
 
-- **双 Job 权限隔离（`macos-release.yml`）**：
-  - `build` Job 仅使用只读权限（`contents: read`、`actions: read`），不绑定 `release_environment`，不接触任何签名证书、Sparkle 私钥或 Cloudflare R2 凭据；负责编译、测试、执行 `post_bundle_script` 并组装未签名 `.app`，打包归档后计算 SHA-256 传出。
+- **三 Job 权限隔离（`macos-release.yml`）**：
+  - 并行 `cancel-duplicate-ci` Job 运行在 `ubuntu-latest`，仅持 `actions: write`，不绑定 `release_environment`，不接触任何 Secrets，也不检出仓库代码；负责取消同提交排队中或运行 `<60s` 的重复 `main` push CI，保留已完成或运行更久的任务以支持 `--reuse`。
+  - `build` Job 仅使用只读权限（`contents: read`、`actions: read`），不绑定 `release_environment`，不接触任何签名证书、Sparkle 私钥或 Cloudflare R2 凭据；先执行快速 `Info.plist` / `*.strings` 静态校验，再通过克隆 SwiftPM 缓存重叠 `swift test` 与 `swift build -c release`，执行 `post_bundle_script` 并组装未签名 `.app`，打包归档后计算 SHA-256 传出。
   - `sign-and-publish` Job 绑定 `release_environment` 与 `contents: write`，严禁执行调用方仓库的任何 `./build.sh`、测试或 `post_bundle_script`；先严格校验未签名产物 SHA-256 并安全解包，仅在 `$RUNNER_TEMP/moda-signing`（`umask 077`）解包签名材料并在 `if: always()` 中清理，最后由受信任共享脚本完成代码签名、DMG 打包、Sparkle 签名、GitHub Release 发布与 R2 同步。
 - **上下文与基址锁定**：
   - `macos-release.yml` 内部强制要求 `github.ref_type == 'tag'` 且 `github.repository_owner == 'ModaInnovation'`。
   - R2 上传优先使用按应用前缀隔离的上传代理令牌（`MODA_R2_UPLOAD_TOKEN`），工作流与 `upload-r2-release.sh` 双层严格锁定上传代理基址为 `https://notify.modainnovation.com/internal/r2`，拒绝任意其他外部域名；仅在未提供 `MODA_R2_UPLOAD_TOKEN` 时回退旧直传模式，并继续双层锁定 `CLOUDFLARE_API_BASE_URL=https://api.cloudflare.com/client/v4`。
   - 认证令牌一律通过 `umask 077` / `chmod 600` 临时 header 文件传给 `curl`，严禁出现在命令行参数中，且强制 `--proto '=https' --proto-redir '=https'`。
-- **端到端 Ed25519 验签**：
-  - `verify-distribution.sh` 从应用 `Resources/Info.plist` 提取 `SUPublicEDKey`，使用 macOS 原生 Swift CryptoKit 验证 R2 `appcast.xml` 的全量 feed 签名与 DMG `<enclosure>` 的 `sparkle:edSignature`。
+- **跨平台端到端 Ed25519 验签**：
+  - `macos-verify-distribution.yml` 默认运行在 `ubuntu-latest`；`verify-distribution.sh` 通过 `plutil` 或 Python `plistlib` 读取 `SUPublicEDKey`，通过 Python `xml.etree.ElementTree` 解析 `appcast.xml`（拒绝 `<!DOCTYPE`/`<!ENTITY>`），并在 Linux 使用 OpenSSL 3+（`-rawin`）或在 macOS 使用 Swift CryptoKit 完成全量 feed 与 DMG `<enclosure>` Ed25519 验签。
+- **可选 Sparkle 归档缓存**：
+  - `sparkle.sh` 在下载前检查 `${MODA_SPARKLE_CACHE_DIR:-/opt/moda-cache/sparkle}`，拒绝符号链接并强校验 SHA-256。
 
 ## 四仓差异兼容与扩展钩子
 
@@ -168,7 +173,7 @@ jobs:
 - `app_name`：可选应用名。
 - `extra_download_urls`：可选官网直链下载 URL 列表（支持 302 跳转至 `dl.modainnovation.com` 或 GitHub Releases）。
 - `r2_public_base_url` / `r2_app_slug`：可选 R2 公网基址与 slug 覆盖。
-- `runs_on`。
+- `runs_on`：Runner 标签（默认 `ubuntu-latest`）。
 
 ## 私有仓（如 `modahub`）R2-only 自更新直连复用接口
 
