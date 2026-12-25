@@ -207,6 +207,26 @@ R2_SIGNED="$TMP_DIR/r2-signed.xml"
 sign_feed_xml "$PRIV_KEY" "$GH_UNSIGNED" "$GH_SIGNED"
 sign_feed_xml "$PRIV_KEY" "$R2_UNSIGNED" "$R2_SIGNED"
 
+GH_DESC_UNSIGNED="$TMP_DIR/gh-desc-unsigned.xml"
+R2_DESC_UNSIGNED="$TMP_DIR/r2-desc-unsigned.xml"
+GH_DESC_SIGNED="$TMP_DIR/gh-desc-signed.xml"
+R2_DESC_SIGNED="$TMP_DIR/r2-desc-signed.xml"
+DESC_CDATA="<description><![CDATA[<h3>What's New</h3><ul><li>Fix &lt;script&gt; &amp; &lt;!DOCTYPE&gt; 中文更新</li></ul>]]]]><![CDATA[><p>ok</p>]]></description>"
+python3 - "$GH_UNSIGNED" "$GH_DESC_UNSIGNED" "$DESC_CDATA" <<'PY'
+import sys
+src, dst, desc = sys.argv[1:4]
+raw = open(src, encoding="utf-8").read()
+open(dst, "w", encoding="utf-8").write(raw.replace("      <enclosure ", f"      {desc}\n      <enclosure ", 1))
+PY
+python3 - "$R2_UNSIGNED" "$R2_DESC_UNSIGNED" "$DESC_CDATA" <<'PY'
+import sys
+src, dst, desc = sys.argv[1:4]
+raw = open(src, encoding="utf-8").read()
+open(dst, "w", encoding="utf-8").write(raw.replace("      <enclosure ", f"      {desc}\n      <enclosure ", 1))
+PY
+sign_feed_xml "$PRIV_KEY" "$GH_DESC_UNSIGNED" "$GH_DESC_SIGNED"
+sign_feed_xml "$PRIV_KEY" "$R2_DESC_UNSIGNED" "$R2_DESC_SIGNED"
+
 NO_BUNDLE_UNSIGNED="$TMP_DIR/no-bundle-unsigned.xml"
 NO_BUNDLE_SIGNED="$TMP_DIR/no-bundle-signed.xml"
 grep -v 'bundleIdentifier' "$R2_UNSIGNED" > "$NO_BUNDLE_UNSIGNED"
@@ -337,7 +357,9 @@ run_verify() {
 
 run_verify "$GH_REPO_DIR" "$GH_SIGNED" "$R2_SIGNED" "https://dl.modainnovation.com/modabar/v0.17.1/modaBar-0.17.1-arm64.dmg" >/dev/null
 run_verify "$R2_REPO_DIR" "$GH_SIGNED" "$R2_SIGNED" "https://dl.modainnovation.com/modabar/v0.17.1/modaBar-0.17.1-arm64.dmg" >/dev/null
-pass "verify-distribution.sh passes GitHub and R2 verification without plutil/xmllint (openssl_ed25519=${USE_OPENSSL_ED25519})"
+run_verify "$GH_REPO_DIR" "$GH_DESC_SIGNED" "$R2_DESC_SIGNED" "https://dl.modainnovation.com/modabar/v0.17.1/modaBar-0.17.1-arm64.dmg" >/dev/null
+run_verify "$R2_REPO_DIR" "$GH_DESC_SIGNED" "$R2_DESC_SIGNED" "https://dl.modainnovation.com/modabar/v0.17.1/modaBar-0.17.1-arm64.dmg" >/dev/null
+pass "verify-distribution.sh passes GitHub and R2 verification (incl. CDATA <description>) without plutil/xmllint (openssl_ed25519=${USE_OPENSSL_ED25519})"
 
 for case_spec in \
     "doctype:$R2_REPO_DIR:$GH_SIGNED:$DOCTYPE_SIGNED:https://dl.modainnovation.com/modabar/v0.17.1/modaBar-0.17.1-arm64.dmg" \

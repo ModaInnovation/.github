@@ -474,6 +474,24 @@ sign_section = rel_text.split("\n  sign-and-publish:\n", 1)[1]
 assert "./build.sh" not in sign_section, "sign-and-publish must never invoke caller ./build.sh"
 assert "MODA_POST_BUNDLE_SCRIPT" not in sign_section, "sign-and-publish must never invoke post_bundle_script"
 assert "MODA_TEST_COMMAND" not in sign_section, "sign-and-publish must never invoke test_command"
+assert "fetch-depth: 0" in sign_section, "sign-and-publish must checkout full history for release notes"
+assert "fetch-tags: true" in sign_section, "sign-and-publish must fetch tags for annotated release notes"
+assert "bash _moda-infra/scripts/macos/release-notes.sh" in sign_section
+assert 'appcast.sh --release-notes-html "$MODA_RELEASE_NOTES_HTML_FILE"' in sign_section
+assert 'publish.sh --notes-file "$MODA_RELEASE_NOTES_FILE"' in sign_section
+assert 'args+=(--release-notes-file "$MODA_RELEASE_NOTES_SUMMARY_FILE")' in sign_section
+notes_step = sign_section.split("- name: 生成发布说明\n", 1)[1].split("\n      - name: ", 1)[0]
+for secret_name in (
+    "APP_KEYCHAIN",
+    "SPARKLE_PRIVATE_KEY",
+    "MODA_R2_UPLOAD_TOKEN",
+    "SIGNING_CERT_SHA256",
+    "KEYCHAIN_BASE64",
+    "KEYCHAIN_PASSWORD",
+    "CLOUDFLARE_",
+):
+    assert secret_name not in notes_step, f"release notes step must not reference {secret_name}"
+assert "secrets." not in notes_step and "secrets[" not in notes_step
 
 verify_text = open(os.path.join(root, ".github", "workflows", "macos-verify-distribution.yml"), encoding="utf-8").read()
 assert "default: 'ubuntu-latest'" in verify_text, "macos-verify-distribution.yml must default runs_on to ubuntu-latest"
@@ -506,6 +524,10 @@ for legacy_input in ("keychain_base64_secret", "keychain_password_secret"):
     body = m.group(1)
     assert re.search(r"^\s+required:\s*false\s*$", body, re.MULTILINE), f"{legacy_input} must be required: false"
     assert re.search(r"^\s+default:\s*''\s*$", body, re.MULTILINE), f"{legacy_input} must default to empty string"
+
+rn_match = re.search(r"^      release_notes:\n((?:        [^\n]+\n)+)", inputs_block, re.MULTILINE)
+assert rn_match, "macos-release.yml missing release_notes input"
+assert re.search(r"^\s+default:\s*''\s*$", rn_match.group(1), re.MULTILINE), "release_notes must default to '' for auto-generation"
 
 assert "KEYCHAIN_BASE64: ${{ secrets.APP_KEYCHAIN_BASE64 || (inputs.keychain_base64_secret != '' && secrets[inputs.keychain_base64_secret]) || secrets.KEYCHAIN_BASE64 }}" in sign_section
 assert "KEYCHAIN_PASSWORD: ${{ secrets.APP_KEYCHAIN_PASSWORD || (inputs.keychain_password_secret != '' && secrets[inputs.keychain_password_secret]) || secrets.KEYCHAIN_PASSWORD }}" in sign_section

@@ -35,6 +35,8 @@ jobs:
           persist-credentials: false
       - name: Run Linux cross-platform tests
         run: bash tests/test-linux.sh
+      - name: Run release notes tests
+        run: bash tests/test-release-notes.sh
 
   test:
     runs-on: macos-15
