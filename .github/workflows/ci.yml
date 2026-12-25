@@ -1,8 +1,14 @@
 name: CI
 
 on:
-  push:
   pull_request:
+  push:
+    branches:
+      - main
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 permissions:
   contents: read
@@ -39,7 +45,9 @@ jobs:
         run: bash tests/test-release-notes.sh
 
   test:
-    runs-on: macos-15
+    # Self-hosted runner for main, tags, and same-repo PRs; remove MODA_MAC_RUNNER to fall back to GitHub-hosted macos-15.
+    # 自托管虚拟机用于 main、标签和本仓库分支的 PR；删除 MODA_MAC_RUNNER 变量即切回 GitHub 托管 macos-15。
+    runs-on: ${{ (github.ref == 'refs/heads/main' || github.ref_type == 'tag' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) && vars.MODA_MAC_RUNNER || 'macos-15' }}
     timeout-minutes: 15
     permissions:
       contents: read
