@@ -1,6 +1,11 @@
 #!/bin/bash
 set -euo pipefail
 
+# Prevent CI runner environment (e.g., GITHUB_REPOSITORY=ModaInnovation/.github) from leaking into fixtures.
+unset GITHUB_REPOSITORY GH_REPO GITHUB_REF_NAME R2_APP_SLUG MODA_R2_APP_SLUG
+unset MODA_RELEASE_TAG MODA_PREVIOUS_RELEASE_TAG
+unset MODA_RELEASE_NOTES MODA_RELEASE_NOTES_FILE MODA_RELEASE_NOTES_HTML_FILE MODA_RELEASE_NOTES_SUMMARY_FILE
+
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 RELEASE_NOTES_SCRIPT="$ROOT_DIR/scripts/macos/release-notes.sh"
 PUBLISH_SCRIPT="$ROOT_DIR/scripts/macos/publish.sh"
@@ -164,7 +169,7 @@ grep -q "BEGIN PGP SIGNATURE" <<< "$OUT_SIG" && fail "1c: PGP signature block le
 # 1d: Footer-only when outside git repo with no notes
 OUT_EMPTY_DIR="$TMP_DIR/no-git"
 mkdir -p "$OUT_EMPTY_DIR"
-OUT_1D=$(cd "$OUT_EMPTY_DIR" && bash "$RELEASE_NOTES_SCRIPT" --tag v0.1.0)
+OUT_1D=$(cd "$OUT_EMPTY_DIR" && GITHUB_REPOSITORY="" GH_REPO="" bash "$RELEASE_NOTES_SCRIPT" --tag v0.1.0)
 EXPECTED_FOOTER=$(printf '%s\n\n%s' "$FOOTER_EN" "$FOOTER_ZH")
 [[ "$OUT_1D" == "$EXPECTED_FOOTER" ]] || fail "1d: expected footer-only output, got: $OUT_1D"
 
@@ -317,6 +322,9 @@ for forbidden in ("<script", "<style", "<iframe", "]]>", "<!doctype", "<!entity"
     assert forbidden not in lower_html, f"forbidden token in HTML: {forbidden}"
 assert "&lt;script&gt;" in html_text, "expected escaped <script>"
 assert "中文" in html_text, "expected Chinese Unicode preserved"
+assert "中文与English混合长日志条目" in html_text, "expected list-item truncation to reach second <ul> after comment"
+assert "…</li>" in html_text, "expected truncated list item to end with ellipsis"
+assert len(html_text.encode("utf-8")) > 3500, f"expected HTML near budget, got {len(html_text.encode('utf-8'))} bytes"
 
 # Must parse cleanly wrapped inside Sparkle <description><![CDATA[...]]></description>
 wrapped = (
@@ -363,16 +371,113 @@ bash "$RELEASE_NOTES_SCRIPT" --tag v1.0.1 --notes-file "$SINGLE_HUGE" \
 assert_no_control_chars_and_valid_utf8 "$OUT_4B/notes.html" 4096
 assert_no_control_chars_and_valid_utf8 "$OUT_4B/notes.txt" 4000 4000
 
-# Bare URL input produces footer in summary (never a bare URL)
+# Bare URL input (including uppercase >4000 bytes) produces footer in summary (never a bare URL)
 BARE_URL_FILE="$TMP_DIR/bare-url.md"
 printf 'https://example.com/release-notes\n' > "$BARE_URL_FILE"
 OUT_4C="$TMP_DIR/out-4c"
 bash "$RELEASE_NOTES_SCRIPT" --tag v1.0.2 --notes-file "$BARE_URL_FILE" --output-summary "$OUT_4C/notes.txt"
-if grep -qE '^https?://[^[:space:]]+$' "$OUT_4C/notes.txt"; then
+if grep -qiE '^https?://[^[:space:]]+$' "$OUT_4C/notes.txt"; then
     fail "4c: summary must never be a bare URL"
 fi
 grep -q "$FOOTER_EN" "$OUT_4C/notes.txt" || fail "4c: bare URL summary should fall back to footer"
-pass "hostile chars, control bytes, Unicode, single-line multibyte truncation, and bare-URL guard"
+
+BARE_UPPER_URL_FILE="$TMP_DIR/bare-upper-url.md"
+python3 - "$BARE_UPPER_URL_FILE" <<'PY'
+import sys
+open(sys.argv[1], "w", encoding="utf-8").write("HTTPS://EXAMPLE.COM/" + ("A" * 4200) + "\n")
+PY
+OUT_4C2="$TMP_DIR/out-4c2"
+bash "$RELEASE_NOTES_SCRIPT" --tag v1.0.2 --notes-file "$BARE_UPPER_URL_FILE" --output-summary "$OUT_4C2/notes.txt"
+if grep -qiE '^https?://[^[:space:]]+$' "$OUT_4C2/notes.txt"; then
+    fail "4c2: uppercase >4000-byte bare URL leaked into summary"
+fi
+grep -q "$FOOTER_EN" "$OUT_4C2/notes.txt" || fail "4c2: uppercase bare URL summary should fall back to footer"
+
+# 4d: Multi-<ul> >4096-byte truncation preserves sections after the first <ul>
+MULTI_UL_FILE="$TMP_DIR/multi-ul.md"
+python3 - "$MULTI_UL_FILE" <<'PY'
+import sys
+lines = [
+    "## Highlights",
+    "- Faster startup and indexing",
+    "- Lower idle memory usage",
+    "",
+    "## Bug Fixes",
+    "- Fixed window placement after wake",
+    "- Fixed shortcut recording focus",
+    "",
+    "## Performance & Details",
+]
+for i in range(60):
+    lines.append(f"- Item {i}: " + ("优化长列表渲染性能与内存回收 " * 4))
+open(sys.argv[1], "w", encoding="utf-8").write("\n".join(lines) + "\n")
+PY
+OUT_4D="$TMP_DIR/out-4d"
+bash "$RELEASE_NOTES_SCRIPT" --tag v1.0.3 --notes-file "$MULTI_UL_FILE" --output-html "$OUT_4D/notes.html"
+assert_no_control_chars_and_valid_utf8 "$OUT_4D/notes.html" 4096
+python3 - "$OUT_4D/notes.html" <<'PY'
+import sys, xml.etree.ElementTree as ET
+html_text = open(sys.argv[1], "r", encoding="utf-8").read()
+for expected in (
+    "<h3>Highlights</h3>",
+    "<li>Faster startup and indexing</li>",
+    "<h3>Bug Fixes</h3>",
+    "<li>Fixed window placement after wake</li>",
+    "<h3>Performance &amp; Details</h3>",
+    "…",
+):
+    assert expected in html_text, f"4d: missing {expected!r} in multi-ul HTML"
+wrapped = (
+    '<?xml version="1.0" encoding="utf-8"?>'
+    '<rss version="2.0" xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle">'
+    f'<channel><item><description><![CDATA[{html_text}]]></description></item></channel></rss>'
+)
+ET.fromstring(wrapped)
+PY
+
+# 4e: Non-final block fitting without room for trailing <p>…</p> still emits clean ellipsis
+BOUNDARY_FILE="$TMP_DIR/boundary.md"
+python3 - "$BOUNDARY_FILE" <<'PY'
+import sys
+# <p>...</p> is 7 bytes overhead; 4081 + 7 = 4088 fits in 4095 without 11-byte "\n<p>…</p>"
+open(sys.argv[1], "w", encoding="utf-8").write(("A" * 4081) + "\n\n## Dropped Section\n\n- Should not appear\n")
+PY
+OUT_4E="$TMP_DIR/out-4e"
+bash "$RELEASE_NOTES_SCRIPT" --tag v1.0.4 --notes-file "$BOUNDARY_FILE" --output-html "$OUT_4E/notes.html"
+assert_no_control_chars_and_valid_utf8 "$OUT_4E/notes.html" 4096
+python3 - "$OUT_4E/notes.html" <<'PY'
+import sys
+html_text = open(sys.argv[1], "r", encoding="utf-8").read()
+assert "…" in html_text, "4e: missing ellipsis at exact budget boundary"
+assert "Dropped Section" not in html_text, "4e: dropped section unexpectedly appeared"
+PY
+
+# 4f: CRLF (\r\n) and lone CR (\r) normalize cleanly to LF across all 3 outputs
+CRLF_FILE="$TMP_DIR/crlf.md"
+python3 - "$CRLF_FILE" <<'PY'
+import sys
+raw = "## Heading 标题\r\n\r\n- First item 第一项\r- Second item 第二项\r\n- Third item\r\n\r\nParagraph line 1\rParagraph line 2\r\n"
+open(sys.argv[1], "wb").write(raw.encode("utf-8"))
+PY
+OUT_4F="$TMP_DIR/out-4f"
+bash "$RELEASE_NOTES_SCRIPT" --tag v1.0.5 --notes-file "$CRLF_FILE" \
+    --output-md "$OUT_4F/notes.md" \
+    --output-html "$OUT_4F/notes.html" \
+    --output-summary "$OUT_4F/notes.txt"
+python3 - "$OUT_4F/notes.md" "$OUT_4F/notes.html" "$OUT_4F/notes.txt" <<'PY'
+import sys
+for path in sys.argv[1:4]:
+    raw = open(path, "rb").read()
+    assert b"\r" not in raw, f"4f: raw CR byte found in {path}"
+html_text = open(sys.argv[2], "r", encoding="utf-8").read()
+for expected in (
+    "<li>First item 第一项</li>",
+    "<li>Second item 第二项</li>",
+    "<li>Third item</li>",
+):
+    assert expected in html_text, f"4f: CRLF/CR normalization broke list structure: missing {expected!r}"
+PY
+pass "hostile chars, control bytes, Unicode, multi-ul/boundary/CRLF truncation, and bare-URL guard"
 
 # --- Test 5: upload-r2-release.sh latest.json releaseNotes field ---
 R2_DIR="$TMP_DIR/r2-test"
@@ -554,6 +659,11 @@ SHIM
     cat > "$AC_SPARKLE/bin/sign_update" <<'SHIM'
 #!/bin/bash
 set -euo pipefail
+
+# Prevent CI runner environment (e.g., GITHUB_REPOSITORY=ModaInnovation/.github) from leaking into fixtures.
+unset GITHUB_REPOSITORY GH_REPO GITHUB_REF_NAME R2_APP_SLUG MODA_R2_APP_SLUG
+unset MODA_RELEASE_TAG MODA_PREVIOUS_RELEASE_TAG
+unset MODA_RELEASE_NOTES MODA_RELEASE_NOTES_FILE MODA_RELEASE_NOTES_HTML_FILE MODA_RELEASE_NOTES_SUMMARY_FILE
 verify=false; print_sig=false; key_file=""; args=()
 while [[ $# -gt 0 ]]; do
     case "$1" in --verify) verify=true; shift ;; -p) print_sig=true; shift ;; -f) key_file=$2; shift 2 ;; *) args+=("$1"); shift ;; esac
@@ -584,7 +694,10 @@ SHIM
     # 7a: Omitted --release-notes-html produces no <description>
     (
         cd "$AC_REPO"
-        PATH="$AC_SHIMS:$PATH" MOCK_MOUNT_PLIST="$AC_REPO/Resources/Info.plist" \
+        PATH="$AC_SHIMS:$PATH" \
+        GITHUB_REPOSITORY="ModaInnovation/modabar" \
+        GH_REPO="ModaInnovation/modabar" \
+        MOCK_MOUNT_PLIST="$AC_REPO/Resources/Info.plist" \
         MODA_OUTPUT_DIR="$AC_OUT" \
         bash "$APPCAST_SCRIPT" --key "$PRIV_KEY" --sparkle-dir "$AC_SPARKLE" >/dev/null
     )
@@ -596,7 +709,10 @@ SHIM
     for html_case in "$OUT_4/notes.html" "$RAW_CDATA_HTML"; do
         (
             cd "$AC_REPO"
-            PATH="$AC_SHIMS:$PATH" MOCK_MOUNT_PLIST="$AC_REPO/Resources/Info.plist" \
+            PATH="$AC_SHIMS:$PATH" \
+            GITHUB_REPOSITORY="ModaInnovation/modabar" \
+            GH_REPO="ModaInnovation/modabar" \
+            MOCK_MOUNT_PLIST="$AC_REPO/Resources/Info.plist" \
             MODA_OUTPUT_DIR="$AC_OUT" \
             bash "$APPCAST_SCRIPT" --key "$PRIV_KEY" --sparkle-dir "$AC_SPARKLE" \
                 --release-notes-html "$html_case" >/dev/null
@@ -647,7 +763,10 @@ SHIM
     printf '<!DOCTYPE html><p>nope</p>\n' > "$BAD_HTML"
     if (
         cd "$AC_REPO"
-        PATH="$AC_SHIMS:$PATH" MOCK_MOUNT_PLIST="$AC_REPO/Resources/Info.plist" \
+        PATH="$AC_SHIMS:$PATH" \
+        GITHUB_REPOSITORY="ModaInnovation/modabar" \
+        GH_REPO="ModaInnovation/modabar" \
+        MOCK_MOUNT_PLIST="$AC_REPO/Resources/Info.plist" \
         MODA_OUTPUT_DIR="$AC_OUT" \
         bash "$APPCAST_SCRIPT" --key "$PRIV_KEY" --sparkle-dir "$AC_SPARKLE" \
             --release-notes-html "$BAD_HTML" >/dev/null 2>&1

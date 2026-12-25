@@ -91,8 +91,8 @@ SUMMARY_CONTENT_MAX_CHARS = 3999
 
 ANSI_CSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
-FULL_CHANGELOG_RE = re.compile(r"^\s*\*\*Full Changelog\*\*:\s*https?://\S+\s*$")
-BARE_URL_RE = re.compile(r"^\s*https?://\S+\s*$")
+FULL_CHANGELOG_RE = re.compile(r"^\s*\*\*Full Changelog\*\*:\s*https?://\S+\s*$", re.IGNORECASE)
+BARE_URL_RE = re.compile(r"^\s*https?://\S+\s*$", re.IGNORECASE)
 REPO_RE = re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$")
 SEMVER_RE = re.compile(r"^v(\d+)\.(\d+)\.(\d+)(?:-(.+))?$")
 SIG_BLOCK_RE = re.compile(r"(?:^|\n)-----BEGIN (?:PGP|SSH) SIGNATURE-----")
@@ -414,10 +414,20 @@ def parse_blocks(md_text: str) -> List[Tuple[str, object]]:
     return blocks
 
 
-def truncate_raw_for_wrap(raw: str, wrap_fn: Callable[[str], str], budget: int) -> str:
-    full = wrap_fn(raw)
-    if utf8_len(full) <= budget:
-        return full
+def truncate_raw_for_wrap(
+    raw: str,
+    wrap_fn: Callable[[str], str],
+    budget: int,
+    force_ellipsis: bool = False,
+) -> str:
+    if force_ellipsis:
+        with_ellipsis = wrap_fn(raw.rstrip() + "…")
+        if utf8_len(with_ellipsis) <= budget:
+            return with_ellipsis
+    else:
+        full = wrap_fn(raw)
+        if utf8_len(full) <= budget:
+            return full
     lo = 0
     hi = len(raw)
     best = ""
@@ -457,7 +467,8 @@ def build_html(md_text: str) -> str:
     blocks = parse_blocks(md_text)
     if not blocks:
         blocks = [("p", FOOTER_EN), ("p", FOOTER_ZH)]
-    full_html = "\n".join(render_block_full(b) for b in blocks).replace("]]>", "]]]]><![CDATA[>")
+    full_html = "\n".join(render_block_full(b) for b in blocks)
+    assert "]]>" not in full_html
     if utf8_len(full_html) <= HTML_CONTENT_MAX_BYTES:
         return full_html
 
@@ -478,11 +489,17 @@ def build_html(md_text: str) -> str:
                 parts.append(rendered)
                 used += sep_bytes + utf8_len(rendered)
                 continue
+            if kind == "h" and parts:
+                if used + ellipsis_bytes <= HTML_CONTENT_MAX_BYTES:
+                    parts.append(ellipsis_block)
+                    used += ellipsis_bytes
+                break
             rem = HTML_CONTENT_MAX_BYTES - used - sep_bytes
             trunc = truncate_raw_for_wrap(
                 raw_text,
                 lambda s, t=tag_name: f"<{t}>{render_inline(s)}</{t}>",
                 rem,
+                force_ellipsis=True,
             )
             if trunc and (not parts or rem >= 32):
                 parts.append(trunc)
@@ -503,7 +520,8 @@ def build_html(md_text: str) -> str:
             break
         li_parts: List[str] = []
         li_used = 0
-        truncated_in_list = False
+        list_truncated = False
+        inline_ellipsis = False
         for item in items:
             li_sep = "\n" if li_parts else ""
             li_html = f"<li>{render_inline(item)}</li>"
@@ -521,6 +539,7 @@ def build_html(md_text: str) -> str:
                 li_parts.append(li_html)
                 li_used += len(li_sep) + utf8_len(li_html)
                 continue
+            list_truncated = True
             rem_li = (
                 HTML_CONTENT_MAX_BYTES
                 - used
@@ -534,16 +553,22 @@ def build_html(md_text: str) -> str:
                 item,
                 lambda s: f"<li>{render_inline(s)}</li>",
                 rem_li,
+                force_ellipsis=True,
             )
             if trunc_li and (not li_parts or rem_li >= 32):
                 li_parts.append(trunc_li)
-                truncated_in_list = True
+                inline_ellipsis = True
             break
+        if not list_truncated:
+            ul_html = ul_open + "\n".join(li_parts) + ul_close
+            parts.append(ul_html)
+            used += sep_bytes + utf8_len(ul_html)
+            continue
         if li_parts:
             ul_html = ul_open + "\n".join(li_parts) + ul_close
             parts.append(ul_html)
             used += sep_bytes + utf8_len(ul_html)
-            if not truncated_in_list and used + ellipsis_bytes <= HTML_CONTENT_MAX_BYTES:
+            if not inline_ellipsis and used + ellipsis_bytes <= HTML_CONTENT_MAX_BYTES:
                 parts.append(ellipsis_block)
                 used += ellipsis_bytes
         elif parts and used + ellipsis_bytes <= HTML_CONTENT_MAX_BYTES:
@@ -551,9 +576,10 @@ def build_html(md_text: str) -> str:
             used += ellipsis_bytes
         break
 
-    result = "\n".join(parts).replace("]]>", "]]]]><![CDATA[>")
+    result = "\n".join(parts)
     if not result:
         result = ellipsis_block
+    assert "]]>" not in result
     assert utf8_len(result) <= HTML_CONTENT_MAX_BYTES
     return result
 
