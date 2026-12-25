@@ -39,6 +39,7 @@ usage() {
   --dmg <path>              DMG 安装包路径（默认: $R2_DMG_PATH）
   --sha256-file <path>      可选：已生成的 .sha256 文件（未指定时自动检测 <dmg>.sha256 或生成）
   --appcast <path>          可选：appcast.xml 路径（未指定时自动检测同目录 appcast.xml）
+  --release-notes-file <path> 可选：摘要文本文件，写入 latest.json 的 releaseNotes 字段（默认 $MODA_RELEASE_NOTES_SUMMARY_FILE）
   --published-at <iso8601>  可选：发布时间 UTC ISO-8601（默认当前 UTC 时间）
   --staging-dir <dir>       可选：保留生成/改写后的元数据文件目录
   --proxy-url <url>         可选：R2 上传代理基址（默认: $MODA_R2_UPLOAD_PROXY_URL 或 https://notify.modainnovation.com/internal/r2）
@@ -115,6 +116,7 @@ dmg_path="${R2_DMG_PATH:-}"
 sha256_file="${R2_SHA256_FILE:-}"
 appcast_path="${R2_APPCAST_PATH:-}"
 appcast_explicit=false
+release_notes_file="${MODA_RELEASE_NOTES_SUMMARY_FILE:-}"
 published_at="${R2_PUBLISHED_AT:-}"
 staging_dir=""
 dry_run=false
@@ -136,6 +138,7 @@ while [[ $# -gt 0 ]]; do
         --dmg) dmg_path=${2:?缺少 --dmg 参数}; shift 2 ;;
         --sha256-file) sha256_file=${2:?缺少 --sha256-file 参数}; shift 2 ;;
         --appcast) appcast_path=${2:?缺少 --appcast 参数}; appcast_explicit=true; shift 2 ;;
+        --release-notes-file) release_notes_file=${2:?缺少 --release-notes-file 参数}; shift 2 ;;
         --published-at) published_at=${2:?缺少 --published-at 参数}; shift 2 ;;
         --staging-dir) staging_dir=${2:?缺少 --staging-dir 参数}; shift 2 ;;
         --proxy-url) proxy_url=${2:?缺少 --proxy-url 参数}; shift 2 ;;
@@ -238,6 +241,10 @@ if [[ "$tag" == *-* && "$allow_prerelease_pointers" == false ]]; then
 fi
 
 [[ -n "$dmg_path" && -f "$dmg_path" ]] || die "未找到 DMG 安装包：${dmg_path:-<empty>}"
+if [[ -n "$release_notes_file" ]]; then
+    [[ -f "$release_notes_file" ]] || die "未找到发布说明摘要文件：$release_notes_file"
+    command -v python3 >/dev/null 2>&1 || die "处理发布说明摘要需要 python3。"
+fi
 dmg_filename="$(basename "$dmg_path")"
 dmg_size=$(file_size_bytes "$dmg_path")
 [[ "$dmg_size" =~ ^[1-9][0-9]*$ ]] || die "DMG 文件大小必须为正整数：$dmg_size"
@@ -316,17 +323,95 @@ public_dmg_url="${public_base_url}/${encoded_dmg_key}"
 latest_json_path=""
 if [[ "$skip_latest" == false ]]; then
     latest_json_path="${work_dir}/latest.json"
-    jq -n \
-        --arg app "$slug" \
-        --arg tag "$tag" \
-        --arg version "$version" \
-        --arg asset "$dmg_filename" \
-        --arg url "$public_dmg_url" \
-        --arg sha256 "$dmg_sha256" \
-        --argjson size "$dmg_size" \
-        --arg publishedAt "$published_at" \
-        '{app: $app, tag: $tag, version: $version, asset: $asset, url: $url, sha256: $sha256, size: $size, publishedAt: $publishedAt}' \
-        > "$latest_json_path"
+    sanitized_notes_path=""
+    if [[ -n "$release_notes_file" ]]; then
+        sanitized_notes_path="${tmp_dir}/release-notes-sanitized.txt"
+        python3 - "$release_notes_file" "$sanitized_notes_path" <<'PY'
+import re
+import sys
+
+MAX_BYTES = 4000
+MAX_CHARS = 4000
+
+src_path, dst_path = sys.argv[1:3]
+with open(src_path, "rb") as fh:
+    raw = fh.read().decode("utf-8", errors="replace")
+
+text = raw.replace("\r\n", "\n").replace("\r", "\n")
+text = re.sub(r"\x1b\[[0-9;?]*[ -/]*[@-~]", "", text)
+text = re.sub(r"<!--.*?-->", "", text, flags=re.DOTALL)
+text = "".join(
+    ch
+    for ch in text
+    if not (
+        (ord(ch) < 0x20 and ch not in ("\t", "\n"))
+        or ord(ch) == 0x7F
+        or ord(ch) in (0xFFFE, 0xFFFF)
+        or 0xD800 <= ord(ch) <= 0xDFFF
+    )
+)
+text = "\n".join(line.rstrip(" \t") for line in text.split("\n"))
+text = re.sub(r"\n{3,}", "\n\n", text).strip()
+
+def utf8_len(s: str) -> int:
+    return len(s.encode("utf-8"))
+
+if text and (utf8_len(text) > MAX_BYTES or len(text) > MAX_CHARS):
+    kept = []
+    for line in text.split("\n"):
+        cand = "\n".join(kept + [line]) + "\n…"
+        if utf8_len(cand) <= MAX_BYTES and len(cand) <= MAX_CHARS:
+            kept.append(line)
+        else:
+            break
+    if kept:
+        text = "\n".join(kept).rstrip() + "\n…"
+    else:
+        first_line = text.split("\n", 1)[0]
+        lo = 0
+        hi = len(first_line)
+        best = "…"
+        while lo <= hi:
+            mid = (lo + hi) // 2
+            cand = first_line[:mid].rstrip() + "…"
+            if utf8_len(cand) <= MAX_BYTES and len(cand) <= MAX_CHARS:
+                best = cand
+                lo = mid + 1
+            else:
+                hi = mid - 1
+        text = best
+
+with open(dst_path, "w", encoding="utf-8", newline="") as fh:
+    if text:
+        fh.write(text)
+PY
+    fi
+    if [[ -n "$sanitized_notes_path" && -s "$sanitized_notes_path" ]]; then
+        jq -n \
+            --arg app "$slug" \
+            --arg tag "$tag" \
+            --arg version "$version" \
+            --arg asset "$dmg_filename" \
+            --arg url "$public_dmg_url" \
+            --arg sha256 "$dmg_sha256" \
+            --argjson size "$dmg_size" \
+            --arg publishedAt "$published_at" \
+            --rawfile releaseNotes "$sanitized_notes_path" \
+            '{app: $app, tag: $tag, version: $version, asset: $asset, url: $url, sha256: $sha256, size: $size, publishedAt: $publishedAt, releaseNotes: $releaseNotes}' \
+            > "$latest_json_path"
+    else
+        jq -n \
+            --arg app "$slug" \
+            --arg tag "$tag" \
+            --arg version "$version" \
+            --arg asset "$dmg_filename" \
+            --arg url "$public_dmg_url" \
+            --arg sha256 "$dmg_sha256" \
+            --argjson size "$dmg_size" \
+            --arg publishedAt "$published_at" \
+            '{app: $app, tag: $tag, version: $version, asset: $asset, url: $url, sha256: $sha256, size: $size, publishedAt: $publishedAt}' \
+            > "$latest_json_path"
+    fi
 fi
 
 # 4. 校验或改写 appcast.xml 的 enclosure url（优先自动检测已预签名的 appcast-r2.xml）。

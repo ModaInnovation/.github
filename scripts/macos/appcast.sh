@@ -16,8 +16,9 @@ usage() {
   --dmg-name <filename>   可选：覆盖输出目录中的 DMG 文件名
   --tag <tag>             可选：覆盖 R2 路径中的版本标签（默认 v<CFBundleShortVersionString>）
   --key <path>            可选：覆盖 Sparkle Ed25519 私钥路径（默认 $MODA_SIGNING_DIR/sparkle.ed25519）
-  --sparkle-dir <path>    可选：已校验解压的 Sparkle 目录（未指定时自动调用 sparkle.sh）
-  --output <path>         可选：--r2-only 模式下指定 appcast 输出路径（默认 $MODA_OUTPUT_DIR/appcast.xml）
+  --sparkle-dir <path>         可选：已校验解压的 Sparkle 目录（未指定时自动调用 sparkle.sh）
+  --release-notes-html <path>  可选：安全 HTML 发布说明片段，写入 <item><description> CDATA（默认 $MODA_RELEASE_NOTES_HTML_FILE）
+  --output <path>              可选：--r2-only 模式下指定 appcast 输出路径（默认 $MODA_OUTPUT_DIR/appcast.xml）
   -h, --help              显示帮助
 EOF
 }
@@ -31,6 +32,7 @@ dmg_name="${MODA_DMG_NAME:-}"
 release_tag="${MODA_RELEASE_TAG:-}"
 key="${MODA_SPARKLE_PRIVATE_KEY_FILE:-$MODA_SIGNING_DIR/sparkle.ed25519}"
 sparkle_dir=""
+release_notes_html="${MODA_RELEASE_NOTES_HTML_FILE:-}"
 r2_output_path=""
 
 while [[ $# -gt 0 ]]; do
@@ -41,11 +43,17 @@ while [[ $# -gt 0 ]]; do
         --tag) release_tag=${2:?缺少 --tag 参数}; shift 2 ;;
         --key) key=${2:?缺少 --key 参数}; shift 2 ;;
         --sparkle-dir) sparkle_dir=${2:?缺少 --sparkle-dir 参数}; shift 2 ;;
+        --release-notes-html) release_notes_html=${2:?缺少 --release-notes-html 参数}; shift 2 ;;
         --output) r2_output_path=${2:?缺少 --output 参数}; shift 2 ;;
         -h|--help) usage; exit 0 ;;
         *) echo "未知参数：$1" >&2; exit 1 ;;
     esac
 done
+
+if [[ -n "$release_notes_html" ]]; then
+    [[ -f "$release_notes_html" ]] || { echo "未找到发布说明 HTML 文件：$release_notes_html" >&2; exit 1; }
+    command -v python3 >/dev/null 2>&1 || { echo "处理发布说明 HTML 需要 python3。" >&2; exit 1; }
+fi
 
 output_dir="$MODA_OUTPUT_DIR"
 version=$(plutil -extract CFBundleShortVersionString raw "$MODA_INFO_PLIST")
@@ -158,9 +166,47 @@ signature=$("$signer" -f "$key" -p "$dmg")
 "$signer" --verify -f "$key" "$dmg" "$signature"
 length=$(stat -f %z "$dmg")
 
+description_fragment=""
+if [[ -n "$release_notes_html" ]]; then
+    description_fragment="$work_dir/description-fragment.xml"
+    python3 - "$release_notes_html" "$description_fragment" <<'PY'
+import re
+import sys
+
+src_path, dst_path = sys.argv[1:3]
+with open(src_path, "rb") as fh:
+    raw = fh.read().decode("utf-8", errors="replace")
+
+text = raw.replace("\r\n", "\n").replace("\r", "\n")
+text = re.sub(r"\x1b\[[0-9;?]*[ -/]*[@-~]", "", text)
+cleaned = "".join(
+    ch
+    for ch in text
+    if not (
+        (ord(ch) < 0x20 and ch not in ("\t", "\n"))
+        or ord(ch) == 0x7F
+        or ord(ch) in (0xFFFE, 0xFFFF)
+        or 0xD800 <= ord(ch) <= 0xDFFF
+    )
+).strip()
+
+upper = cleaned.upper()
+if "<!DOCTYPE" in upper or "<!ENTITY" in upper:
+    raise SystemExit("发布说明 HTML 拒绝包含 <!DOCTYPE 或 <!ENTITY 声明。")
+
+if cleaned:
+    safe_cdata = cleaned.replace("]]>", "]]]]><![CDATA[>")
+    with open(dst_path, "w", encoding="utf-8", newline="\n") as fh:
+        fh.write(f"      <description><![CDATA[{safe_cdata}]]></description>\n")
+else:
+    open(dst_path, "w", encoding="utf-8").close()
+PY
+fi
+
 write_and_sign_appcast() {
     local enclosure_url=$1 xml_path=$2 dest_path=$3
-    cat > "$xml_path" <<XML
+    {
+        cat <<XML
 <?xml version="1.0" encoding="utf-8"?>
 <rss version="2.0" xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle">
   <channel>
@@ -171,11 +217,17 @@ write_and_sign_appcast() {
       <sparkle:version>$build</sparkle:version>
       <sparkle:shortVersionString>$version</sparkle:shortVersionString>
       <sparkle:minimumSystemVersion>$minimum</sparkle:minimumSystemVersion>
+XML
+        if [[ -n "$description_fragment" && -s "$description_fragment" ]]; then
+            cat "$description_fragment"
+        fi
+        cat <<XML
       <enclosure url="$enclosure_url" length="$length" type="application/octet-stream" sparkle:edSignature="$signature"/>
     </item>
   </channel>
 </rss>
 XML
+    } > "$xml_path"
     xmllint --nonet --noout "$xml_path"
     "$signer" -f "$key" "$xml_path"
     "$signer" --verify -f "$key" "$xml_path"

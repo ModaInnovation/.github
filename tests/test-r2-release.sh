@@ -352,7 +352,7 @@ MOCK_MODE_FILE="$TMP_DIR/mock.mode"
 printf 'normal' > "$MOCK_MODE_FILE"
 
 python3 - "$LOG_FILE" "$PORT_FILE" "$MOCK_MODE_FILE" <<'PY' &
-import hashlib, json, sys, urllib.parse
+import hashlib, json, os, socketserver, sys, urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 log_path, port_path, mode_path = sys.argv[1:4]
@@ -520,17 +520,23 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("ETag", '"head-verified"')
         self.end_headers()
 
-server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-with open(port_path, "w", encoding="utf-8") as fh:
+class LocalThreadingHTTPServer(ThreadingHTTPServer):
+    def server_bind(self):
+        socketserver.TCPServer.server_bind(self)
+        self.server_name = "127.0.0.1"
+        self.server_port = self.server_address[1]
+
+server = LocalThreadingHTTPServer(("127.0.0.1", 0), Handler)
+tmp_port_path = port_path + ".tmp"
+with open(tmp_port_path, "w", encoding="utf-8") as fh:
     fh.write(str(server.server_address[1]))
+os.replace(tmp_port_path, port_path)
 server.serve_forever()
 PY
 MOCK_PID=$!
 
-for _ in $(seq 1 50); do
-    [[ -s "$PORT_FILE" ]] && break
-    sleep 0.05
-done
+for _ in $(seq 1 100); do [[ -s "$PORT_FILE" ]] && break; sleep 0.1; done
+[[ -s "$PORT_FILE" ]] || fail "mock HTTP server failed to write port file"
 MOCK_PORT=$(cat "$PORT_FILE")
 MOCK_API="http://127.0.0.1:${MOCK_PORT}/client/v4"
 

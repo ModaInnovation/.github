@@ -104,10 +104,10 @@ on:
         required: false
         default: false
       release_notes:
-        description: 'GitHub Release 说明正文'
+        description: '可选：覆盖自动生成的发布说明正文（留空时按 附注标签 > GitHub Release Notes API > git log > 双语系统要求 自动生成）'
         type: string
         required: false
-        default: "For Macs with Apple silicon running macOS 15 or later.\n\n适用于 Apple 芯片 Mac，需 macOS 15 或更新版本。"
+        default: ''
       runs_on:
         description: 'GitHub Actions macOS runner 标签'
         type: string
@@ -433,7 +433,6 @@ jobs:
       GH_REPO: ${{ github.repository }}
       MODA_INFRA_DIR: ${{ github.workspace }}/_moda-infra
       MODA_APP_NAME: ${{ inputs.app_name }}
-      MODA_RELEASE_NOTES: ${{ inputs.release_notes }}
     steps:
       - name: 校验发布上下文与 infra_ref
         env:
@@ -468,6 +467,7 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
+          fetch-tags: true
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           repository: ModaInnovation/.github
@@ -491,10 +491,36 @@ jobs:
           releases=$(gh release list --exclude-drafts --exclude-pre-releases --json tagName --limit 1)
           if [[ $(jq -e 'length' <<< "$releases") == 0 ]]; then
             echo 'PREVIOUS_FEED=--first' >> "$GITHUB_ENV"
+            echo 'PREVIOUS_RELEASE_TAG=' >> "$GITHUB_ENV"
           else
             gh release download --pattern appcast.xml --dir "$RUNNER_TEMP"
+            prev_tag=$(jq -r '.[0].tagName // empty' <<< "$releases")
             echo "PREVIOUS_FEED=$RUNNER_TEMP/appcast.xml" >> "$GITHUB_ENV"
+            echo "PREVIOUS_RELEASE_TAG=$prev_tag" >> "$GITHUB_ENV"
           fi
+      - name: 生成发布说明
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MODA_RELEASE_NOTES: ${{ inputs.release_notes }}
+        run: |
+          notes_dir="$RUNNER_TEMP/release-notes"
+          mkdir -p "$notes_dir"
+          args=(
+            --tag "$GITHUB_REF_NAME"
+            --repo "$GITHUB_REPOSITORY"
+            --output-md "$notes_dir/notes.md"
+            --output-html "$notes_dir/notes.html"
+            --output-summary "$notes_dir/notes.txt"
+          )
+          if [[ -n "${PREVIOUS_RELEASE_TAG:-}" && "${PREVIOUS_RELEASE_TAG}" != "$GITHUB_REF_NAME" ]]; then
+            args+=(--previous-tag "$PREVIOUS_RELEASE_TAG")
+          fi
+          bash _moda-infra/scripts/macos/release-notes.sh "${args[@]}"
+          {
+            echo "MODA_RELEASE_NOTES_FILE=$notes_dir/notes.md"
+            echo "MODA_RELEASE_NOTES_HTML_FILE=$notes_dir/notes.html"
+            echo "MODA_RELEASE_NOTES_SUMMARY_FILE=$notes_dir/notes.txt"
+          } >> "$GITHUB_ENV"
       - name: 下载未签名应用产物
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -528,14 +554,14 @@ jobs:
           bash _moda-infra/scripts/macos/release-version.sh "$GITHUB_REF_NAME" "$PREVIOUS_FEED"
           bash _moda-infra/scripts/macos/runner-signing.sh
           bash _moda-infra/scripts/macos/sign-and-package.sh --unsigned-app "$MODA_UNSIGNED_APP" --refresh-info-plist
-          bash _moda-infra/scripts/macos/appcast.sh
+          bash _moda-infra/scripts/macos/appcast.sh --release-notes-html "$MODA_RELEASE_NOTES_HTML_FILE"
       - name: 清理签名文件
         if: always()
         run: rm -rf -- "${{ runner.temp }}/moda-signing" "$RUNNER_TEMP/${MODA_APP_NAME:-}.cer"
       - name: 发布已校验的 GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: bash _moda-infra/scripts/macos/publish.sh
+        run: bash _moda-infra/scripts/macos/publish.sh --notes-file "$MODA_RELEASE_NOTES_FILE"
       - name: Sync release assets to Cloudflare R2
         env:
           MODA_R2_UPLOAD_PROXY_URL: https://notify.modainnovation.com/internal/r2
@@ -581,5 +607,8 @@ jobs:
           fi
           if [[ -n "$published_at" ]]; then
             args+=(--published-at "$published_at")
+          fi
+          if [[ -n "${MODA_RELEASE_NOTES_SUMMARY_FILE:-}" && -f "$MODA_RELEASE_NOTES_SUMMARY_FILE" ]]; then
+            args+=(--release-notes-file "$MODA_RELEASE_NOTES_SUMMARY_FILE")
           fi
           bash _moda-infra/scripts/macos/upload-r2-release.sh "${args[@]}"

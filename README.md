@@ -25,6 +25,7 @@ scripts/macos/
   sign-and-package.sh            # Trusted signing and DMG packaging (embeds Sparkle, signs, builds the DMG, never runs caller scripts)
   ci-prepare.sh                  # Safely verifies and reuses main build artifacts, or tests and builds in parallel
   release-version.sh             # Validates the tag, verifies the previous appcast and stops Sparkle build numbers from going backwards
+  release-notes.sh               # Generates sanitized Markdown, HTML (<description>), and summary release notes (annotated tag > API > git log > footer)
   appcast.sh                     # Mounts and checks the DMG, checks the Ed25519 key pair, generates and signs appcast.xml and appcast-r2.xml
   publish.sh                     # Creates a draft release, uploads assets, checks SHA-256 and promotes it to Latest
   upload-r2-release.sh           # Syncs the DMG, .sha256, appcast.xml and latest.json atomically under the shared R2 contract (supports --r2-only and public checks)
@@ -162,7 +163,7 @@ Notes:
 
 ### `macos-release.yml` inputs and secrets
 - `infra_ref` (**required**): a 40-character lowercase SHA that matches `@<commit-sha>` in `uses:`.
-- Takes the build inputs above, plus `release_environment` (defaults to `macos-release`), `signing_cert_sha256`, `require_signing_cert_sha256` (defaults to `true`) and `release_notes`. The optional inputs `keychain_base64_secret`, `keychain_password_secret`, `sparkle_private_key_secret` and `signing_cert_sha256_secret` (all empty by default) exist only to help older callers migrate.
+- Takes the build inputs above, plus `release_environment` (defaults to `macos-release`), `signing_cert_sha256`, `require_signing_cert_sha256` (defaults to `true`) and `release_notes` (defaults to `''`, enabling automatic release notes generation). The optional inputs `keychain_base64_secret`, `keychain_password_secret`, `sparkle_private_key_secret` and `signing_cert_sha256_secret` (all empty by default) exist only to help older callers migrate.
 - Cloudflare R2 inputs: `r2_public_base_url` (defaults to `https://dl.modainnovation.com`), `r2_app_slug` (defaults to the lowercase repository name) and `require_r2_upload` (defaults to `false`, which prints a warning and skips the upload when credentials are missing). `r2_bucket` (defaults to `moda-releases`), `r2_account_id_secret` and `r2_api_token_secret` are only for the legacy direct upload.
 - Recommended explicit secrets: `APP_KEYCHAIN_BASE64`, `APP_KEYCHAIN_PASSWORD`, `SPARKLE_PRIVATE_KEY`, `MODA_R2_UPLOAD_TOKEN` (used with the locked proxy `https://notify.modainnovation.com/internal/r2`) and, optionally, `SIGNING_CERT_SHA256`.
 - Backward-compatible secrets, used only when the ones above are missing: `KEYCHAIN_BASE64`, `KEYCHAIN_PASSWORD`, `CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_R2_API_TOKEN`, `CLOUDFLARE_API_TOKEN`.
@@ -174,6 +175,28 @@ Notes:
 - `extra_download_urls`: optional list of website download URLs (302 redirects to `dl.modainnovation.com` or GitHub Releases are supported).
 - `r2_public_base_url` / `r2_app_slug`: optional overrides for the public R2 base URL and slug.
 - `runs_on`: runner label (defaults to `ubuntu-latest`).
+
+## Automatic release notes
+
+`scripts/macos/release-notes.sh` runs once in `macos-release.yml` (before signing credentials are loaded) and writes three sanitized outputs for every release:
+
+- `notes.md` → GitHub Release body (passed via `publish.sh --notes-file`, which also feeds Feishu release notifications)
+- `notes.html` → Sparkle `appcast.xml` / `appcast-r2.xml` `<description><![CDATA[...]]></description>` (HTML-escaped, `]]>`-split, `<= 4096` UTF-8 bytes)
+- `notes.txt` → R2 `latest.json` optional `"releaseNotes"` field (`<= 4000` UTF-8 bytes/chars, no HTML comments)
+
+Sources are resolved in strict priority order:
+1. Explicit `--notes-file` / `MODA_RELEASE_NOTES_FILE` or non-empty `release_notes` / `MODA_RELEASE_NOTES` override.
+2. Annotated Git tag message (`git cat-file -t refs/tags/<tag> == "tag"` only; lightweight tags are ignored).
+3. GitHub Release Notes API (`POST repos/<owner>/<repo>/releases/generate-notes`, failing over quietly if offline or empty).
+4. `git log <prev_tag>..HEAD --no-merges` (capped at 25 bullets, or the last 20 non-merge commits on the first tag) under `## What's New`.
+5. Bilingual macOS 15 Apple silicon footer appended once when absent (or emitted alone when no notes or commits exist).
+
+To write custom release notes for a tag, use an annotated tag:
+
+```bash
+git tag -a v1.2.3 -m $'## Highlights\n\n- Improved startup speed'
+git push origin v1.2.3
+```
 
 ## R2-only self-update for private repositories (such as `modahub`)
 

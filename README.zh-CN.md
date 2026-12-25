@@ -25,6 +25,7 @@ scripts/macos/
   sign-and-package.sh            # 可信签名与 DMG 打包（嵌入 Sparkle、代码签名、DMG 制作，不执行调用方脚本）
   ci-prepare.sh                  # 安全校验并复用 main 构建产物，或并行测试与编译
   release-version.sh             # 标签校验、旧 appcast 验签、Sparkle 构建号防倒退
+  release-notes.sh               # 生成脱敏的 Markdown、HTML（<description>）与摘要发布说明（附注标签 > API > git log > 页脚）
   appcast.sh                     # 挂载 DMG 校验、Ed25519 公私钥配对校验、生成并签发 appcast.xml 与 appcast-r2.xml
   publish.sh                     # Draft 发布、资产上传与 SHA-256 核对、转正 Latest
   upload-r2-release.sh           # 按统一 R2 契约原子同步 DMG、.sha256、appcast.xml 与 latest.json（支持 --r2-only 与公网校验）
@@ -162,7 +163,7 @@ jobs:
 
 ### `macos-release.yml` Inputs & Secrets
 - `infra_ref`（**必填**）：40 位小写 SHA，与 `uses:` 中的 `@<commit-sha>` 保持一致。
-- 继承上述构建参数，另提供：`release_environment`（默认 `macos-release`）、`signing_cert_sha256`、`require_signing_cert_sha256`（默认 `true`）、`release_notes`，以及仅用于旧调用方平滑迁移的可选输入 `keychain_base64_secret`、`keychain_password_secret`、`sparkle_private_key_secret`、`signing_cert_sha256_secret`（均默认空字符串）。
+- 继承上述构建参数，另提供：`release_environment`（默认 `macos-release`）、`signing_cert_sha256`、`require_signing_cert_sha256`（默认 `true`）、`release_notes`（默认 `''`，留空时自动生成发布说明），以及仅用于旧调用方平滑迁移的可选输入 `keychain_base64_secret`、`keychain_password_secret`、`sparkle_private_key_secret`、`signing_cert_sha256_secret`（均默认空字符串）。
 - Cloudflare R2 同步输入：`r2_public_base_url`（默认 `https://dl.modainnovation.com`）、`r2_app_slug`（默认仓库名小写）、`require_r2_upload`（默认 `false`，未配置凭据时输出 warning 并跳过），以及仅用于旧直传模式兼容的 `r2_bucket`（默认 `moda-releases`）、`r2_account_id_secret`、`r2_api_token_secret`。
 - 推荐显式 Secrets：`APP_KEYCHAIN_BASE64`、`APP_KEYCHAIN_PASSWORD`、`SPARKLE_PRIVATE_KEY`、`MODA_R2_UPLOAD_TOKEN`（配合锁定代理地址 `https://notify.modainnovation.com/internal/r2`），以及可选 `SIGNING_CERT_SHA256`。
 - 向后兼容 Secrets（仅在未提供上述新显式 Secret 时作为回退）：`KEYCHAIN_BASE64`、`KEYCHAIN_PASSWORD`、`CLOUDFLARE_ACCOUNT_ID`、`CLOUDFLARE_R2_API_TOKEN`、`CLOUDFLARE_API_TOKEN`。
@@ -174,6 +175,28 @@ jobs:
 - `extra_download_urls`：可选官网直链下载 URL 列表（支持 302 跳转至 `dl.modainnovation.com` 或 GitHub Releases）。
 - `r2_public_base_url` / `r2_app_slug`：可选 R2 公网基址与 slug 覆盖。
 - `runs_on`：Runner 标签（默认 `ubuntu-latest`）。
+
+## 自动发布说明
+
+`scripts/macos/release-notes.sh` 会在 `macos-release.yml` 加载签名凭据之前执行一次，并生成三份已脱敏产物：
+
+- `notes.md` → GitHub Release 正文（经 `publish.sh --notes-file` 传入，同时供飞书发版通知读取摘要）
+- `notes.html` → Sparkle `appcast.xml` / `appcast-r2.xml` 的 `<description><![CDATA[...]]></description>`（严格 HTML 转义、安全拆分 `]]>`、`<= 4096` UTF-8 字节）
+- `notes.txt` → R2 `latest.json` 的可选 `"releaseNotes"` 字段（`<= 4000` UTF-8 字节与字符，剥离 HTML 注释）
+
+来源严格按以下优先级解析：
+1. 显式 `--notes-file` / `MODA_RELEASE_NOTES_FILE` 或非空 `release_notes` / `MODA_RELEASE_NOTES`。
+2. 附注 Git 标签正文（仅限 `git cat-file -t refs/tags/<tag> == "tag"`；轻量标签不会作为发布说明）。
+3. GitHub Release Notes API（`POST repos/<owner>/<repo>/releases/generate-notes`，离线或无实质内容时静默回退）。
+4. `git log <prev_tag>..HEAD --no-merges`（最多 25 条；首次发版取最近 20 条非合并提交），输出在 `## What's New` 下。
+5. 简洁双语 Apple 芯片 macOS 15 系统要求页脚（若正文未包含则追加一次，仅在无说明且无提交时单独输出）。
+
+如需为某个版本手写发布说明，请使用附注标签（annotated tag）：
+
+```bash
+git tag -a v1.2.3 -m $'## Highlights\n\n- 提升启动速度'
+git push origin v1.2.3
+```
 
 ## 私有仓（如 `modahub`）R2-only 自更新直连复用接口
 
