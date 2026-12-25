@@ -142,7 +142,7 @@ PORT_FILE="$TMP_DIR/mock.port"
 printf '{"appcast_status":200,"appcast_body_b64":"","r2_objects":{},"pub_overrides":{},"pub_seq":{}}\n' > "$MOCK_STATE"
 
 python3 - "$MOCK_STATE" "$MOCK_LOG" "$PORT_FILE" <<'PY' &
-import base64, json, sys, urllib.parse
+import base64, json, os, socketserver, sys, urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 state_path, log_path, port_path = sys.argv[1:4]
 
@@ -200,12 +200,22 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self): self._pub(False)
     def do_HEAD(self): self._pub(True)
 
-srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-open(port_path, "w").write(str(srv.server_address[1]))
+class LocalThreadingHTTPServer(ThreadingHTTPServer):
+    def server_bind(self):
+        socketserver.TCPServer.server_bind(self)
+        self.server_name = "127.0.0.1"
+        self.server_port = self.server_address[1]
+
+srv = LocalThreadingHTTPServer(("127.0.0.1", 0), Handler)
+tmp_port_path = port_path + ".tmp"
+with open(tmp_port_path, "w", encoding="utf-8") as fh:
+    fh.write(str(srv.server_address[1]))
+os.replace(tmp_port_path, port_path)
 srv.serve_forever()
 PY
 MOCK_PID=$!
-for _ in $(seq 1 50); do [[ -s "$PORT_FILE" ]] && break; sleep 0.05; done
+for _ in $(seq 1 100); do [[ -s "$PORT_FILE" ]] && break; sleep 0.1; done
+[[ -s "$PORT_FILE" ]] || fail "mock HTTP server failed to write port file"
 MOCK_PORT=$(cat "$PORT_FILE")
 GATE_REMOTE_URL="http://127.0.0.1:${MOCK_PORT}/gate/appcast.xml"
 
