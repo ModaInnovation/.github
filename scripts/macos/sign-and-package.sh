@@ -144,7 +144,7 @@ else
     owned_sparkle="$sparkle"
 fi
 
-for critical_rel in "Contents" "Contents/MacOS" "Contents/Resources" "Contents/Frameworks" "Contents/Info.plist" "Contents/Resources/Sparkle-LICENSE.txt" "Contents/_CodeSignature"; do
+for critical_rel in "Contents" "Contents/MacOS" "Contents/Resources" "Contents/Frameworks" "Contents/PlugIns" "Contents/Info.plist" "Contents/Resources/Sparkle-LICENSE.txt" "Contents/_CodeSignature"; do
     if [[ -L "$unsigned_app/$critical_rel" ]]; then
         echo "拒绝未签名应用中的关键符号链接路径：$critical_rel" >&2
         exit 1
@@ -155,12 +155,16 @@ app="$work/disk/${MODA_APP_NAME}.app"
 mkdir -p "$work/disk"
 ditto --noextattr --norsrc "$unsigned_app" "$app"
 
-for critical_rel in "Contents" "Contents/MacOS" "Contents/Resources" "Contents/Frameworks" "Contents/Info.plist" "Contents/Resources/Sparkle-LICENSE.txt" "Contents/_CodeSignature"; do
+for critical_rel in "Contents" "Contents/MacOS" "Contents/Resources" "Contents/Frameworks" "Contents/PlugIns" "Contents/Info.plist" "Contents/Resources/Sparkle-LICENSE.txt" "Contents/_CodeSignature"; do
     if [[ -L "$app/$critical_rel" ]]; then
         echo "拒绝签名暂存应用中的关键符号链接路径：$critical_rel" >&2
         exit 1
     fi
 done
+if [[ -e "$app/Contents/PlugIns" && ! -d "$app/Contents/PlugIns" ]]; then
+    echo "应用 Contents/PlugIns 必须为目录。" >&2
+    exit 1
+fi
 
 if [[ "$refresh_info_plist" == true ]]; then
     rm -f -- "$app/Contents/Info.plist"
@@ -221,43 +225,263 @@ if [[ -n "$custom_keychain" ]]; then
     keychain_args=(--keychain "$custom_keychain")
 fi
 
+# Resolve signing mode once so embedded .appex bundles and the outer .app use the same path.
+sign_mode=""
+sign_identity=""
+sign_leaf_sha1=""
 if [[ -n "$pin_leaf_sha1" ]]; then
-    requirement="identifier \"${MODA_BUNDLE_ID}\" and certificate leaf = H\"${pin_leaf_sha1}\""
-    codesign --force --timestamp=none ${keychain_args[@]+"${keychain_args[@]}"} \
-        --sign "$identity" -r="designated => $requirement" "$app"
-    codesign --verify --strict -R="$requirement" "$app"
+    sign_mode="pin_leaf"
+    sign_identity="$identity"
+    sign_leaf_sha1="$pin_leaf_sha1"
 elif [[ -n "$identity" ]]; then
-    codesign --force --options runtime --timestamp ${keychain_args[@]+"${keychain_args[@]}"} \
-        --sign "$identity" "$app"
+    sign_mode="identity"
+    sign_identity="$identity"
 else
-    identity=$(<"$signing_dir/identity.sha1")
-    [[ "$identity" =~ ^[A-Fa-f0-9]{40}$ ]]
-    requirement="identifier \"${MODA_BUNDLE_ID}\" and certificate leaf = H\"${identity}\""
-    (
-        security unlock-keychain -p "$(<"$signing_dir/unlock")" "$keychain"
-        trap 'security lock-keychain "$keychain"' EXIT
-        codesign --force --timestamp=none --keychain "$keychain" --sign "$identity" \
-            -r="designated => $requirement" "$app"
-    )
-    codesign --verify --strict -R="$requirement" "$app"
+    sign_mode="local_keychain"
+    sign_identity=$(<"$signing_dir/identity.sha1")
+    [[ "$sign_identity" =~ ^[A-Fa-f0-9]{40}$ ]]
+    sign_leaf_sha1="$sign_identity"
 fi
+
+sign_bundle() {
+    local target=$1
+    local target_bundle_id=$2
+    local entitlements_plist=${3:-}
+    local ent_args=()
+    if [[ -n "$entitlements_plist" ]]; then
+        ent_args=(--entitlements "$entitlements_plist")
+    fi
+    local requirement=""
+    case "$sign_mode" in
+        pin_leaf)
+            requirement="identifier \"${target_bundle_id}\" and certificate leaf = H\"${sign_leaf_sha1}\""
+            codesign --force --timestamp=none ${keychain_args[@]+"${keychain_args[@]}"} \
+                ${ent_args[@]+"${ent_args[@]}"} \
+                --sign "$sign_identity" -r="designated => $requirement" "$target"
+            codesign --verify --strict -R="$requirement" "$target"
+            ;;
+        identity)
+            codesign --force --options runtime --timestamp ${keychain_args[@]+"${keychain_args[@]}"} \
+                ${ent_args[@]+"${ent_args[@]}"} \
+                --sign "$sign_identity" "$target"
+            ;;
+        local_keychain)
+            requirement="identifier \"${target_bundle_id}\" and certificate leaf = H\"${sign_leaf_sha1}\""
+            (
+                security unlock-keychain -p "$(<"$signing_dir/unlock")" "$keychain"
+                trap 'security lock-keychain "$keychain"' EXIT
+                codesign --force --timestamp=none --keychain "$keychain" \
+                    ${ent_args[@]+"${ent_args[@]}"} \
+                    --sign "$sign_identity" -r="designated => $requirement" "$target"
+            )
+            codesign --verify --strict -R="$requirement" "$target"
+            ;;
+    esac
+}
+
+verify_leaf_cert_sha256() {
+    local target=$1
+    local label=$2
+    local cert_extract_dir
+    cert_extract_dir=$(mktemp -d "$work/cert-extract.XXXXXX")
+    codesign -d --extract-certificates="$cert_extract_dir/cert-" "$target" >/dev/null 2>&1
+    local leaf_cert="$cert_extract_dir/cert-0"
+    if [[ ! -s "$leaf_cert" ]]; then
+        echo "无法从已签名${label}提取叶证书：$target" >&2
+        exit 1
+    fi
+    local actual_cert_sha256
+    actual_cert_sha256=$(openssl x509 -inform DER -in "$leaf_cert" -noout -fingerprint -sha256 | sed 's/^.*=//' | tr -d ':[:space:]' | tr '[:lower:]' '[:upper:]')
+    if [[ "$actual_cert_sha256" != "$expected_cert_sha256" ]]; then
+        echo "已签名${label}叶证书 SHA-256（${actual_cert_sha256}）与预期（${expected_cert_sha256}）不匹配。" >&2
+        exit 1
+    fi
+}
+
+# Stamp host versions into embedded .appex extensions and re-sign them with minimal sandbox entitlements
+# before signing the outer .app bundle. Untrusted entitlements from build artifacts are never reused.
+if [[ -d "$app/Contents/PlugIns" ]]; then
+    shopt -s nullglob
+    appex_bundles=("$app/Contents/PlugIns"/*.[aA][pP][pP][eE][xX])
+    shopt -u nullglob
+    if [[ ${#appex_bundles[@]} -gt 0 ]]; then
+        host_short_version=$(plutil -extract CFBundleShortVersionString raw "$app/Contents/Info.plist")
+        host_bundle_version=$(plutil -extract CFBundleVersion raw "$app/Contents/Info.plist")
+        if [[ -z "$host_short_version" || -z "$host_bundle_version" ]]; then
+            echo "宿主应用 Info.plist 缺少有效的 CFBundleShortVersionString 或 CFBundleVersion。" >&2
+            exit 1
+        fi
+        appex_entitlements="$work/appex-entitlements.plist"
+        cat > "$appex_entitlements" <<'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>com.apple.security.app-sandbox</key>
+	<true/>
+</dict>
+</plist>
+EOF
+        for appex in "${appex_bundles[@]}"; do
+            if [[ -L "$appex" || ! -d "$appex" ]]; then
+                echo "拒绝无效或符号链接扩展包：$appex" >&2
+                exit 1
+            fi
+            if [[ -L "$appex/Contents" || ! -d "$appex/Contents" ]]; then
+                echo "拒绝缺失或符号链接扩展包 Contents 目录：$appex" >&2
+                exit 1
+            fi
+            if [[ -L "$appex/Contents/MacOS" || ! -d "$appex/Contents/MacOS" ]]; then
+                echo "拒绝缺失或符号链接扩展包 Contents/MacOS 目录：$appex" >&2
+                exit 1
+            fi
+            if [[ -L "$appex/Contents/Info.plist" || ! -f "$appex/Contents/Info.plist" ]]; then
+                echo "拒绝缺失或符号链接扩展包 Info.plist：$appex" >&2
+                exit 1
+            fi
+            if [[ -L "$appex/Contents/_CodeSignature" ]]; then
+                echo "拒绝符号链接扩展包 _CodeSignature：$appex" >&2
+                exit 1
+            fi
+
+            appex_meta=$(python3 - "$appex" "$MODA_BUNDLE_ID" <<'PY'
+import os
+import plistlib
+import re
+import stat
+import sys
+
+appex_path, host_bundle_id = sys.argv[1:3]
+real_appex = os.path.realpath(appex_path)
+
+for dirpath, dirnames, filenames in os.walk(real_appex, followlinks=False):
+    for name in list(dirnames) + list(filenames):
+        full = os.path.join(dirpath, name)
+        st = os.lstat(full)
+        if stat.S_ISLNK(st.st_mode):
+            target = os.readlink(full)
+            if os.path.isabs(target):
+                raise SystemExit(f"扩展包包含绝对符号链接：{full} -> {target}")
+            resolved = os.path.realpath(full)
+            if resolved != real_appex and not resolved.startswith(real_appex + os.sep):
+                raise SystemExit(f"扩展包包含越界符号链接：{full} -> {resolved}")
+
+macos_dir = os.path.join(appex_path, "Contents", "MacOS")
+for entry in sorted(os.listdir(macos_dir)):
+    if os.path.islink(os.path.join(macos_dir, entry)):
+        raise SystemExit(f"扩展包 Contents/MacOS 包含非法符号链接：{entry}")
+
+plist_path = os.path.join(appex_path, "Contents", "Info.plist")
+try:
+    with open(plist_path, "rb") as fh:
+        data = plistlib.load(fh)
+except Exception as exc:
+    raise SystemExit(f"无法解析扩展包 Info.plist：{exc}")
+if not isinstance(data, dict):
+    raise SystemExit("扩展包 Info.plist 根节点必须为 dict。")
+
+appex_id = data.get("CFBundleIdentifier")
+if (
+    not isinstance(appex_id, str)
+    or not appex_id.startswith(host_bundle_id + ".")
+    or ".." in appex_id
+    or not re.fullmatch(r"[A-Za-z0-9.-]+", appex_id)
+    or not re.fullmatch(
+        r"[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)+",
+        appex_id,
+    )
+):
+    raise SystemExit(f"扩展包 CFBundleIdentifier 无效（必须以 {host_bundle_id}. 开头且为合法反向域名）：{appex_id!r}")
+
+pkg_type = data.get("CFBundlePackageType")
+if pkg_type != "XPC!":
+    raise SystemExit(f"扩展包 CFBundlePackageType 必须为 'XPC!'（实际：{pkg_type!r}）。")
+
+ns_ext = data.get("NSExtension")
+ext_point = ns_ext.get("NSExtensionPointIdentifier") if isinstance(ns_ext, dict) else None
+allowed_points = {
+    "com.apple.quicklook.preview",
+    "com.apple.quicklook.thumbnail",
+}
+if ext_point not in allowed_points:
+    raise SystemExit(f"扩展包 NSExtensionPointIdentifier 不在允许列表中：{ext_point!r}")
+
+appex_exec = data.get("CFBundleExecutable")
+if (
+    not isinstance(appex_exec, str)
+    or not appex_exec
+    or "/" in appex_exec
+    or "\\" in appex_exec
+    or "\x00" in appex_exec
+    or appex_exec in (".", "..")
+    or ".." in appex_exec
+    or not re.fullmatch(r"[A-Za-z0-9]([A-Za-z0-9._-]| [A-Za-z0-9._-])*", appex_exec)
+):
+    raise SystemExit(f"扩展包 CFBundleExecutable 无效：{appex_exec!r}")
+
+print(appex_id)
+print(appex_exec)
+PY
+            )
+            appex_id=""
+            appex_exec=""
+            {
+                IFS= read -r appex_id
+                IFS= read -r appex_exec
+            } <<< "$appex_meta"
+            if [[ -z "$appex_id" || -z "$appex_exec" ]]; then
+                echo "无法读取扩展包标识或可执行文件名：$appex" >&2
+                exit 1
+            fi
+
+            appex_exec_path="$appex/Contents/MacOS/$appex_exec"
+            if [[ -L "$appex_exec_path" || ! -f "$appex_exec_path" ]]; then
+                echo "扩展包缺少合法可执行文件：$appex_exec_path" >&2
+                exit 1
+            fi
+            appex_archs=$(lipo -archs "$appex_exec_path" 2>/dev/null || true)
+            if [[ "$appex_archs" != "arm64" ]]; then
+                echo "扩展包可执行文件架构必须为 arm64（实际：${appex_archs:-unknown}）：$appex_exec_path" >&2
+                exit 1
+            fi
+
+            plutil -replace CFBundleShortVersionString -string "$host_short_version" "$appex/Contents/Info.plist"
+            plutil -replace CFBundleVersion -string "$host_bundle_version" "$appex/Contents/Info.plist"
+            plutil -lint -s "$appex/Contents/Info.plist"
+
+            rm -rf -- "$appex/Contents/_CodeSignature"
+            sign_bundle "$appex" "$appex_id" "$appex_entitlements"
+            codesign --verify --strict --deep "$appex"
+            if [[ -n "$expected_cert_sha256" ]]; then
+                verify_leaf_cert_sha256 "$appex" "扩展"
+            fi
+
+            appex_actual_entitlements="$work/appex-actual-entitlements.plist"
+            rm -f -- "$appex_actual_entitlements"
+            codesign -d --entitlements - --xml "$appex" > "$appex_actual_entitlements" 2>/dev/null
+            python3 - "$appex_actual_entitlements" <<'PY'
+import plistlib
+import sys
+
+with open(sys.argv[1], "rb") as fh:
+    raw = fh.read()
+if not raw.strip():
+    raise SystemExit("已签名扩展包缺少 entitlements。")
+data = plistlib.loads(raw)
+if not isinstance(data, dict) or len(data) != 1 or data.get("com.apple.security.app-sandbox") is not True:
+    raise SystemExit(f"已签名扩展包 entitlements 必须仅包含 com.apple.security.app-sandbox = true（实际：{data!r}）。")
+PY
+            rm -f -- "$appex_actual_entitlements"
+        done
+    fi
+fi
+
+sign_bundle "$app" "$MODA_BUNDLE_ID"
 codesign --verify --strict --deep "$app"
 codesign --verify --strict --deep "$app/Contents/Frameworks/Sparkle.framework"
 
 if [[ -n "$expected_cert_sha256" ]]; then
-    cert_extract_dir="$work/cert-extract"
-    mkdir -p "$cert_extract_dir"
-    codesign -d --extract-certificates="$cert_extract_dir/cert-" "$app" >/dev/null 2>&1
-    leaf_cert="$cert_extract_dir/cert-0"
-    if [[ ! -s "$leaf_cert" ]]; then
-        echo "无法从已签名应用提取叶证书：$app" >&2
-        exit 1
-    fi
-    actual_cert_sha256=$(openssl x509 -inform DER -in "$leaf_cert" -noout -fingerprint -sha256 | sed 's/^.*=//' | tr -d ':[:space:]' | tr '[:lower:]' '[:upper:]')
-    if [[ "$actual_cert_sha256" != "$expected_cert_sha256" ]]; then
-        echo "已签名应用叶证书 SHA-256（${actual_cert_sha256}）与预期（${expected_cert_sha256}）不匹配。" >&2
-        exit 1
-    fi
+    verify_leaf_cert_sha256 "$app" "应用"
 fi
 
 ln -s /Applications "$work/disk/Applications"

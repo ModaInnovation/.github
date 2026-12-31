@@ -72,6 +72,7 @@ rm -rf -- "$app_path"
 
 if ! python3 - "$archive" "$dest" "${app_name}.app" "$app_name" <<'PY'
 import os
+import plistlib
 import posixpath
 import shutil
 import stat
@@ -87,9 +88,32 @@ protected_non_symlinks = {
     f"{bundle_root}/Contents/MacOS/{app_name}".lower(),
     f"{bundle_root}/Contents/Resources".lower(),
     f"{bundle_root}/Contents/Frameworks".lower(),
+    f"{bundle_root}/Contents/PlugIns".lower(),
     f"{bundle_root}/Contents/Info.plist".lower(),
     f"{bundle_root}/Contents/Resources/Sparkle-LICENSE.txt".lower(),
+    f"{bundle_root}/Contents/_CodeSignature".lower(),
 }
+
+plugins_prefix = f"{bundle_root}/Contents/PlugIns/".lower()
+
+def is_protected_non_symlink(lower_name: str) -> bool:
+    if lower_name in protected_non_symlinks:
+        return True
+    if not lower_name.startswith(plugins_prefix):
+        return False
+    rel = lower_name[len(plugins_prefix):]
+    parts = rel.split("/")
+    if not parts or not parts[0].endswith(".appex"):
+        return False
+    if len(parts) == 1:
+        return True
+    if len(parts) == 2 and parts[1] == "contents":
+        return True
+    if len(parts) == 3 and parts[1] == "contents" and parts[2] in ("macos", "info.plist", "_codesignature"):
+        return True
+    if len(parts) >= 4 and parts[1] == "contents" and parts[2] == "macos":
+        return True
+    return False
 
 def normalize_member_path(raw: str) -> str:
     if "\x00" in raw or "\\" in raw:
@@ -145,7 +169,7 @@ with tarfile.open(archive_path, mode="r:gz") as tf:
         if not (m.isfile() or m.isdir() or m.issym()):
             raise SystemExit(f"归档包含不支持的成员类型：{m.name!r}")
         if m.issym():
-            if lower_name in protected_non_symlinks:
+            if is_protected_non_symlink(lower_name):
                 raise SystemExit(f"关键 bundle 路径禁止为符号链接：{norm_name!r}")
             target = m.linkname
             if "\x00" in target or "\\" in target or target.startswith("/") or target == "":
@@ -217,6 +241,7 @@ for req_dir in ("Contents", os.path.join("Contents", "MacOS"), os.path.join("Con
 
 for opt_path in (
     os.path.join("Contents", "Frameworks"),
+    os.path.join("Contents", "PlugIns"),
     os.path.join("Contents", "Info.plist"),
     os.path.join("Contents", "Resources", "Sparkle-LICENSE.txt"),
     os.path.join("Contents", "_CodeSignature"),
@@ -224,6 +249,52 @@ for opt_path in (
     p = os.path.join(app_abs, opt_path)
     if os.path.islink(p):
         raise SystemExit(f"关键 bundle 路径禁止为符号链接：{opt_path}")
+
+plugins_dir = os.path.join(app_abs, "Contents", "PlugIns")
+if os.path.lexists(plugins_dir):
+    if os.path.islink(plugins_dir) or not os.path.isdir(plugins_dir):
+        raise SystemExit("关键目录 Contents/PlugIns 无效或为符号链接。")
+    for entry in sorted(os.listdir(plugins_dir)):
+        if not entry.lower().endswith(".appex"):
+            continue
+        appex_abs = os.path.join(plugins_dir, entry)
+        if os.path.islink(appex_abs) or not os.path.isdir(appex_abs):
+            raise SystemExit(f"扩展包目录无效或为符号链接：Contents/PlugIns/{entry}")
+        for req_sub in ("Contents", os.path.join("Contents", "MacOS")):
+            sub_p = os.path.join(appex_abs, req_sub)
+            if os.path.islink(sub_p) or not os.path.isdir(sub_p):
+                raise SystemExit(f"扩展包关键目录缺失或为符号链接：Contents/PlugIns/{entry}/{req_sub}")
+        appex_plist = os.path.join(appex_abs, "Contents", "Info.plist")
+        if os.path.islink(appex_plist) or not os.path.isfile(appex_plist):
+            raise SystemExit(f"扩展包 Info.plist 缺失或为符号链接：Contents/PlugIns/{entry}/Contents/Info.plist")
+        appex_codesig = os.path.join(appex_abs, "Contents", "_CodeSignature")
+        if os.path.islink(appex_codesig):
+            raise SystemExit(f"扩展包 _CodeSignature 禁止为符号链接：Contents/PlugIns/{entry}/Contents/_CodeSignature")
+        appex_macos = os.path.join(appex_abs, "Contents", "MacOS")
+        for item in sorted(os.listdir(appex_macos)):
+            if os.path.islink(os.path.join(appex_macos, item)):
+                raise SystemExit(f"扩展包可执行目录禁止符号链接：Contents/PlugIns/{entry}/Contents/MacOS/{item}")
+        try:
+            with open(appex_plist, "rb") as fh:
+                plist_data = plistlib.load(fh)
+        except Exception as exc:
+            raise SystemExit(f"无法解析扩展包 Info.plist（Contents/PlugIns/{entry}）：{exc}")
+        if not isinstance(plist_data, dict):
+            raise SystemExit(f"扩展包 Info.plist 根节点必须为 dict：Contents/PlugIns/{entry}")
+        appex_exe_name = plist_data.get("CFBundleExecutable")
+        if (
+            not isinstance(appex_exe_name, str)
+            or not appex_exe_name
+            or "/" in appex_exe_name
+            or "\\" in appex_exe_name
+            or "\x00" in appex_exe_name
+            or appex_exe_name in (".", "..")
+            or ".." in appex_exe_name
+        ):
+            raise SystemExit(f"扩展包 CFBundleExecutable 无效：Contents/PlugIns/{entry}")
+        appex_exe = os.path.join(appex_macos, appex_exe_name)
+        if os.path.islink(appex_exe) or not os.path.isfile(appex_exe):
+            raise SystemExit(f"扩展包缺少合法可执行文件：Contents/PlugIns/{entry}/Contents/MacOS/{appex_exe_name}")
 
 exe_path = os.path.join(app_abs, "Contents", "MacOS", app_name)
 if os.path.islink(exe_path) or not os.path.isfile(exe_path):
